@@ -34,8 +34,8 @@ jobs:
                   applicationId = "it.sentiero.tracker"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 11
-                  versionName = "2.0"
+                  versionCode = 13
+                  versionName = "2.2"
               }
 
               signingConfigs {
@@ -118,6 +118,11 @@ jobs:
                       android:name=".SettingsActivity"
                       android:exported="false"
                       android:screenOrientation="sensor" />
+
+                  <service
+                      android:name=".GroupService"
+                      android:exported="false"
+                      android:foregroundServiceType="location" />
 
                   <service
                       android:name=".TrackService"
@@ -749,6 +754,249 @@ jobs:
           }
           SENTIERO_EOF
           mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/GroupService.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.IBinder
+          import org.json.JSONObject
+          import java.io.IOException
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class GroupService : Service(), LocationListener {
+
+              private var lm: LocationManager? = null
+              private var thread: Thread? = null
+              @Volatile private var alive = false
+              @Volatile private var loc: Location? = null
+              private var url = ""
+              private var code = ""
+              private var name = ""
+              private var uid = ""
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (thread != null) return START_NOT_STICKY
+                  url = intent?.getStringExtra("url") ?: ""
+                  code = intent?.getStringExtra("code") ?: ""
+                  name = intent?.getStringExtra("name") ?: "?"
+                  uid = GroupStore.uid(this)
+                  if (url.isEmpty() || code.isEmpty()) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("grp", "Gruppo", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val pi = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, "grp")
+                      .setContentTitle("Xplor3 - gruppo " + code)
+                      .setContentText("Stai condividendo la tua posizione con il gruppo")
+                      .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                  } else {
+                      startForeground(2, n)
+                  }
+                  GroupStore.code = code
+                  GroupStore.running = true
+                  GroupStore.status = "Connessione..."
+                  val m = getSystemService(LocationManager::class.java)
+                  lm = m
+                  try {
+                      m.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 0f, this)
+                      loc = m.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                  } catch (e: SecurityException) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  alive = true
+                  val t = Thread {
+                      while (alive) {
+                          try {
+                              val l = loc
+                              if (l != null) push(l)
+                              fetch()
+                              GroupStore.status = if (l == null) "In attesa del GPS" else "Connesso"
+                          } catch (e: InterruptedException) {
+                              break
+                          } catch (e: Exception) {
+                              GroupStore.status = "Rete assente: riprovo"
+                          }
+                          GroupStore.version = GroupStore.version + 1
+                          try {
+                              Thread.sleep(5000L)
+                          } catch (e: InterruptedException) {
+                              break
+                          }
+                      }
+                  }
+                  thread = t
+                  t.start()
+                  return START_NOT_STICKY
+              }
+
+              private fun http(method: String, u: String, body: String?): String {
+                  val c = URL(u).openConnection() as HttpURLConnection
+                  try {
+                      c.requestMethod = method
+                      c.connectTimeout = 8000
+                      c.readTimeout = 8000
+                      if (body != null) {
+                          c.doOutput = true
+                          c.setRequestProperty("Content-Type", "application/json")
+                          c.outputStream.use { it.write(body.toByteArray()) }
+                      }
+                      val rc = c.responseCode
+                      val st = if (rc in 200..299) c.inputStream else c.errorStream
+                      val txt = st?.bufferedReader()?.use { it.readText() } ?: ""
+                      if (rc !in 200..299) throw IOException("HTTP " + rc)
+                      return txt
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+
+              private fun push(l: Location) {
+                  val o = JSONObject()
+                  o.put("n", name)
+                  o.put("lat", l.latitude)
+                  o.put("lon", l.longitude)
+                  o.put("b", if (l.hasBearing()) l.bearing.toDouble() else -1.0)
+                  o.put("s", if (l.hasSpeed()) l.speed.toDouble() else 0.0)
+                  o.put("t", System.currentTimeMillis())
+                  http("PUT", url + "/groups/" + code + "/" + uid + ".json", o.toString())
+              }
+
+              private fun fetch() {
+                  val txt = http("GET", url + "/groups/" + code + ".json", null).trim()
+                  val list = ArrayList<Member>()
+                  if (txt.isNotEmpty() && txt != "null") {
+                      val root = JSONObject(txt)
+                      val now = System.currentTimeMillis()
+                      val keys = root.keys()
+                      while (keys.hasNext()) {
+                          val k = keys.next()
+                          val o = root.optJSONObject(k) ?: continue
+                          val t = o.optLong("t", 0L)
+                          if (now - t > 30L * 60L * 1000L) continue
+                          list.add(
+                              Member(
+                                  k,
+                                  o.optString("n", "?"),
+                                  o.optDouble("lat", 0.0),
+                                  o.optDouble("lon", 0.0),
+                                  o.optDouble("b", -1.0).toFloat(),
+                                  o.optDouble("s", 0.0).toFloat(),
+                                  t
+                              )
+                          )
+                      }
+                  }
+                  GroupStore.members = list
+              }
+
+              override fun onLocationChanged(l: Location) {
+                  loc = l
+              }
+
+              override fun onProviderEnabled(provider: String) {}
+
+              override fun onProviderDisabled(provider: String) {}
+
+              @Deprecated("Deprecated in Java")
+              override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+
+              override fun onDestroy() {
+                  alive = false
+                  thread?.interrupt()
+                  thread = null
+                  lm?.removeUpdates(this)
+                  val u = url
+                  val c = code
+                  val id = uid
+                  if (u.isNotEmpty() && c.isNotEmpty() && id.isNotEmpty()) {
+                      Thread {
+                          try {
+                              http("DELETE", u + "/groups/" + c + "/" + id + ".json", null)
+                          } catch (e: Exception) {
+                          }
+                      }.start()
+                  }
+                  GroupStore.running = false
+                  GroupStore.members = emptyList()
+                  GroupStore.version = GroupStore.version + 1
+                  super.onDestroy()
+              }
+          }
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/GroupStore.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.content.Context
+
+          object GroupConfig {
+              const val DB_URL = "https://xplor3-e0906-default-rtdb.europe-west1.firebasedatabase.app"
+          }
+
+          class Member(
+              val uid: String,
+              val name: String,
+              val lat: Double,
+              val lon: Double,
+              val bearing: Float,
+              val speed: Float,
+              val t: Long
+          )
+
+          object GroupStore {
+              @Volatile var members: List<Member> = emptyList()
+              @Volatile var running = false
+              @Volatile var status = ""
+              @Volatile var version = 0
+              @Volatile var code = ""
+
+              fun dbUrl(c: Context): String {
+                  val s = c.getSharedPreferences("xplor3", Context.MODE_PRIVATE).getString("db_url", "") ?: ""
+                  val u = if (s.isNotEmpty()) s else GroupConfig.DB_URL
+                  return u.trim().trimEnd('/')
+              }
+
+              fun uid(c: Context): String {
+                  val p = c.getSharedPreferences("xplor3", Context.MODE_PRIVATE)
+                  var u = p.getString("uid", "") ?: ""
+                  if (u.isEmpty()) {
+                      val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+                      val sb = StringBuilder()
+                      for (i in 0 until 12) sb.append(chars[(Math.random() * chars.length).toInt()])
+                      u = sb.toString()
+                      p.edit().putString("uid", u).apply()
+                  }
+                  return u
+              }
+          }
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
           cat > app/src/main/java/it/sentiero/tracker/MainActivity.kt <<'SENTIERO_EOF'
           package it.sentiero.tracker
 
@@ -760,6 +1008,7 @@ jobs:
           import android.content.pm.PackageManager
           import android.graphics.Color
           import android.graphics.Typeface
+          import android.location.Location
           import android.location.LocationManager
           import android.net.Uri
           import android.os.Build
@@ -938,6 +1187,7 @@ jobs:
                   val btnCenter = button(r4, "CENTRA")
                   val r5 = row(panel)
                   val btnSet = button(r5, "IMPOSTAZIONI")
+                  btnGroup = button(r5, "GRUPPO")
                   if (land) {
                       val sc = android.widget.ScrollView(this)
                       sc.setBackgroundColor(Theme.bg(this))
@@ -955,6 +1205,7 @@ jobs:
                   btnNav.setOnClickListener { navigate() }
                   btnList.setOnClickListener { showTracks() }
                   btnDl.setOnClickListener { downloadArea() }
+                  btnGroup.setOnClickListener { showGroup() }
                   btnSet.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
                   btnCenter.setOnClickListener {
                       val m = me
@@ -1093,6 +1344,10 @@ jobs:
               private fun fmt(v: Double, d: Int): String = String.format(Locale.ITALY, "%." + d + "f", v)
 
               private var appliedTopo = false
+              private lateinit var btnGroup: Button
+              private val groupMarkers = ArrayList<Marker>()
+              private var groupVer = -1
+              private var groupWasRunning = false
               private lateinit var compass: CompassView
               private var sensorAz = 0f
               private var sensorOk = false
@@ -1166,6 +1421,7 @@ jobs:
 
               private fun refresh() {
                   updateHeading()
+                  updateGroup()
                   val fx = me?.lastFix
                   if (fx != null) {
                       try {
@@ -1315,6 +1571,178 @@ jobs:
                       }
                       .setNegativeButton("Annulla", null)
                       .show()
+              }
+
+              private fun ago(t: Long): String {
+                  val s = (System.currentTimeMillis() - t) / 1000L
+                  return if (s < 90L) s.toString() + " s fa" else (s / 60L).toString() + " min fa"
+              }
+
+              private fun memberIcon(m: Member): android.graphics.drawable.BitmapDrawable {
+                  val w = dp(90)
+                  val h = dp(58)
+                  val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                  val c = android.graphics.Canvas(bmp)
+                  val pal = intArrayOf(
+                      Color.rgb(230, 80, 60), Color.rgb(40, 150, 90), Color.rgb(150, 70, 200), Color.rgb(230, 160, 30),
+                      Color.rgb(30, 140, 200), Color.rgb(220, 70, 150), Color.rgb(90, 90, 200), Color.rgb(20, 160, 160)
+                  )
+                  val stale = System.currentTimeMillis() - m.t > 60000L
+                  val col = if (stale) Color.GRAY else pal[Math.abs(m.uid.hashCode()) % pal.size]
+                  val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                  val cx = w / 2f
+                  val cy = dp(21).toFloat()
+                  p.color = Color.WHITE
+                  c.drawCircle(cx, cy, dp(19).toFloat(), p)
+                  p.color = col
+                  c.drawCircle(cx, cy, dp(16).toFloat(), p)
+                  p.color = Color.WHITE
+                  p.textAlign = android.graphics.Paint.Align.CENTER
+                  p.isFakeBoldText = true
+                  p.textSize = dp(18).toFloat()
+                  val ini = if (m.name.isNotEmpty()) m.name.substring(0, 1).uppercase() else "?"
+                  c.drawText(ini, cx, cy + dp(6).toFloat(), p)
+                  val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                  tp.textAlign = android.graphics.Paint.Align.CENTER
+                  tp.isFakeBoldText = true
+                  tp.textSize = dp(12).toFloat()
+                  tp.style = android.graphics.Paint.Style.STROKE
+                  tp.strokeWidth = dp(3).toFloat()
+                  tp.color = Color.WHITE
+                  c.drawText(m.name, cx, h - dp(5).toFloat(), tp)
+                  tp.style = android.graphics.Paint.Style.FILL
+                  tp.color = Color.BLACK
+                  c.drawText(m.name, cx, h - dp(5).toFloat(), tp)
+                  return android.graphics.drawable.BitmapDrawable(resources, bmp)
+              }
+
+              private fun updateGroup() {
+                  val running = GroupStore.running
+                  btnGroup.text = if (running) "GRUPPO (" + GroupStore.members.size + ")" else "GRUPPO"
+                  if (GroupStore.version == groupVer && running == groupWasRunning) return
+                  groupVer = GroupStore.version
+                  groupWasRunning = running
+                  for (g in groupMarkers) map.overlays.remove(g)
+                  groupMarkers.clear()
+                  if (running) {
+                      val mine = GroupStore.uid(this)
+                      for (m in GroupStore.members) {
+                          if (m.uid == mine) continue
+                          val mk = Marker(map)
+                          mk.position = GeoPoint(m.lat, m.lon)
+                          mk.icon = memberIcon(m)
+                          mk.setAnchor(0.5f, 0.36f)
+                          mk.title = m.name
+                          mk.snippet = ago(m.t) + ", " + fmt(m.speed * 3.6, 0) + " km/h"
+                          map.overlays.add(mk)
+                          groupMarkers.add(mk)
+                      }
+                  }
+                  map.invalidate()
+              }
+
+              private fun showGroup() {
+                  if (GroupStore.running) {
+                      val fix = me?.lastFix
+                      val mine = GroupStore.uid(this)
+                      val sb = StringBuilder()
+                      sb.append("Codice: ").append(GroupStore.code).append("\nStato: ").append(GroupStore.status).append("\n\n")
+                      var n = 0
+                      for (m in GroupStore.members) {
+                          if (m.uid == mine) continue
+                          n++
+                          sb.append("\u2022 ").append(m.name).append(" - ")
+                          if (fix != null) {
+                              val r = FloatArray(1)
+                              Location.distanceBetween(fix.latitude, fix.longitude, m.lat, m.lon, r)
+                              sb.append(if (r[0] >= 1000f) fmt(r[0] / 1000.0, 1) + " km" else r[0].toInt().toString() + " m").append(" - ")
+                          }
+                          sb.append(ago(m.t)).append("\n")
+                      }
+                      if (n == 0) sb.append("Nessun altro partecipante per ora.")
+                      Theme.dialog(this)
+                          .setTitle("Gruppo")
+                          .setMessage(sb.toString())
+                          .setPositiveButton("Esci dal gruppo") { _, _ ->
+                              stopService(Intent(this, GroupService::class.java))
+                              Toast.makeText(this, "Hai lasciato il gruppo", Toast.LENGTH_SHORT).show()
+                          }
+                          .setNeutralButton("Mostra tutti") { _, _ -> showAllMembers() }
+                          .setNegativeButton("Chiudi", null)
+                          .show()
+                      return
+                  }
+                  if (!hasLoc()) {
+                      askPerms()
+                      return
+                  }
+                  val prefs = getSharedPreferences("xplor3", Context.MODE_PRIVATE)
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(dp(20), dp(8), dp(20), 0)
+                  val hint = TextView(this)
+                  hint.text = "Condividerai la tua posizione in tempo reale con chi entra nel gruppo con lo stesso codice. Puoi uscire quando vuoi."
+                  hint.textSize = 13f
+                  box.addView(hint)
+                  val nameEt = android.widget.EditText(this)
+                  nameEt.hint = "Il tuo nome"
+                  nameEt.setSingleLine(true)
+                  nameEt.setText(prefs.getString("grp_name", ""))
+                  box.addView(nameEt)
+                  val codeEt = android.widget.EditText(this)
+                  codeEt.hint = "Codice gruppo"
+                  codeEt.setSingleLine(true)
+                  val oldCode = prefs.getString("grp_code", "") ?: ""
+                  codeEt.setText(if (oldCode.isNotEmpty()) oldCode else "GIRO-" + (100 + (Math.random() * 900).toInt()))
+                  box.addView(codeEt)
+                  val urlEt: android.widget.EditText? = if (GroupStore.dbUrl(this).isEmpty()) android.widget.EditText(this) else null
+                  if (urlEt != null) {
+                      urlEt.hint = "Indirizzo del database (https://...)"
+                      urlEt.setSingleLine(true)
+                      box.addView(urlEt)
+                  }
+                  Theme.dialog(this)
+                      .setTitle("Unisciti a un gruppo")
+                      .setView(box)
+                      .setPositiveButton("Avvia") { _, _ ->
+                          val nm = nameEt.text.toString().trim().replace(Regex("[\\\\\"<>]"), "")
+                          val cd = codeEt.text.toString().uppercase().replace(Regex("[^A-Z0-9-]"), "")
+                          val url = if (urlEt != null) urlEt.text.toString().trim().trimEnd('/') else GroupStore.dbUrl(this)
+                          if (nm.isEmpty() || cd.length < 4) {
+                              Toast.makeText(this, "Scrivi il tuo nome e un codice di almeno 4 caratteri", Toast.LENGTH_LONG).show()
+                          } else if (!url.startsWith("https://")) {
+                              Toast.makeText(this, "Indirizzo del database mancante o non valido", Toast.LENGTH_LONG).show()
+                          } else {
+                              val ed = prefs.edit()
+                              ed.putString("grp_name", nm)
+                              ed.putString("grp_code", cd)
+                              if (urlEt != null) ed.putString("db_url", url)
+                              ed.apply()
+                              val i = Intent(this, GroupService::class.java)
+                              i.putExtra("name", nm.take(20))
+                              i.putExtra("code", cd)
+                              i.putExtra("url", url)
+                              startForegroundService(i)
+                              Toast.makeText(this, "Condivisione attiva nel gruppo " + cd, Toast.LENGTH_LONG).show()
+                          }
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun showAllMembers() {
+                  val pts = ArrayList<GeoPoint>()
+                  val fix = me?.lastFix
+                  if (fix != null) pts.add(GeoPoint(fix.latitude, fix.longitude))
+                  val mine = GroupStore.uid(this)
+                  for (m in GroupStore.members) if (m.uid != mine) pts.add(GeoPoint(m.lat, m.lon))
+                  if (pts.size < 2) {
+                      Toast.makeText(this, "Servono almeno due posizioni", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  me?.disableFollowLocation()
+                  val bb = BoundingBox.fromGeoPoints(pts)
+                  map.post { map.zoomToBoundingBox(bb, true, dp(64)) }
               }
 
               private fun clearShown() {
