@@ -34,8 +34,8 @@ jobs:
                   applicationId = "it.sentiero.tracker"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 13
-                  versionName = "2.2"
+                  versionCode = 15
+                  versionName = "2.4"
               }
 
               signingConfigs {
@@ -283,6 +283,14 @@ jobs:
                       speedChart = ChartView(this, xs, d.speed, Theme.blue(this), true) { i -> setCursor(i) }
                   }
 
+                  val rbBtn = Button(this)
+                  rbBtn.text = "ROADBOOK (PDF)"
+                  Theme.button(rbBtn)
+                  rbBtn.setOnClickListener { Roadbook.make(this, File(path)) }
+                  val rlp2 = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+                  rlp2.topMargin = dp(20)
+                  root.addView(rbBtn, rlp2)
+
                   val showMap = Button(this)
                   showMap.text = "MOSTRA SULLA MAPPA"
                   Theme.button(showMap)
@@ -294,7 +302,7 @@ jobs:
                       finish()
                   }
                   val mlp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
-                  mlp.topMargin = dp(20)
+                  mlp.topMargin = dp(8)
                   root.addView(showMap, mlp)
 
                   val back = Button(this)
@@ -785,6 +793,8 @@ jobs:
               private var code = ""
               private var name = ""
               private var uid = ""
+              private val seen = HashMap<String, Long>()
+              private var firstFetch = true
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -844,7 +854,12 @@ jobs:
                           }
                           GroupStore.version = GroupStore.version + 1
                           try {
-                              Thread.sleep(5000L)
+                              var k = 0
+                              while (k < 10 && !GroupStore.dirty) {
+                                  Thread.sleep(500L)
+                                  k++
+                              }
+                              GroupStore.dirty = false
                           } catch (e: InterruptedException) {
                               break
                           }
@@ -884,6 +899,11 @@ jobs:
                   o.put("b", if (l.hasBearing()) l.bearing.toDouble() else -1.0)
                   o.put("s", if (l.hasSpeed()) l.speed.toDouble() else 0.0)
                   o.put("t", System.currentTimeMillis())
+                  if (GroupStore.myMsg.isNotEmpty() || GroupStore.mySos) {
+                      o.put("m", if (GroupStore.myMsg.isNotEmpty()) GroupStore.myMsg else "SOS: serve aiuto")
+                      o.put("mt", GroupStore.myMsgT)
+                      o.put("sos", GroupStore.mySos)
+                  }
                   http("PUT", url + "/groups/" + code + "/" + uid + ".json", o.toString())
               }
 
@@ -907,12 +927,42 @@ jobs:
                                   o.optDouble("lon", 0.0),
                                   o.optDouble("b", -1.0).toFloat(),
                                   o.optDouble("s", 0.0).toFloat(),
-                                  t
+                                  t,
+                                  o.optString("m", ""),
+                                  o.optLong("mt", 0L),
+                                  o.optBoolean("sos", false)
                               )
                           )
                       }
                   }
                   GroupStore.members = list
+                  val now2 = System.currentTimeMillis()
+                  for (m in list) {
+                      if (m.uid == uid) continue
+                      if ((m.msg.isNotEmpty() || m.sos) && m.msgT > (seen[m.uid] ?: 0L)) {
+                          seen[m.uid] = m.msgT
+                          if (!firstFetch || now2 - m.msgT < 120000L) notifyMsg(m)
+                      }
+                  }
+                  firstFetch = false
+              }
+
+              private fun notifyMsg(m: Member) {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("grpmsg", "Messaggi di gruppo", NotificationManager.IMPORTANCE_HIGH)
+                  )
+                  val pi = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, "grpmsg")
+                      .setContentTitle(if (m.sos) "SOS da " + m.name else m.name)
+                      .setContentText(if (m.msg.isNotEmpty()) m.msg else "Chiede aiuto: guarda la mappa")
+                      .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                      .setContentIntent(pi)
+                      .setAutoCancel(true)
+                      .build()
+                  nm.notify(100 + (m.uid.hashCode() and 0xff), n)
               }
 
               override fun onLocationChanged(l: Location) {
@@ -966,7 +1016,10 @@ jobs:
               val lon: Double,
               val bearing: Float,
               val speed: Float,
-              val t: Long
+              val t: Long,
+              val msg: String = "",
+              val msgT: Long = 0L,
+              val sos: Boolean = false
           )
 
           object GroupStore {
@@ -975,6 +1028,10 @@ jobs:
               @Volatile var status = ""
               @Volatile var version = 0
               @Volatile var code = ""
+              @Volatile var myMsg = ""
+              @Volatile var myMsgT = 0L
+              @Volatile var mySos = false
+              @Volatile var dirty = false
 
               fun dbUrl(c: Context): String {
                   val s = c.getSharedPreferences("xplor3", Context.MODE_PRIVATE).getString("db_url", "") ?: ""
@@ -1051,6 +1108,7 @@ jobs:
               private lateinit var tvUp: TextView
               private lateinit var btnRec: Button
               private lateinit var btnNav: Button
+              private lateinit var btnNote: Button
               private lateinit var btnDl: Button
               private var downloading = false
               private var appliedDark = false
@@ -1181,6 +1239,7 @@ jobs:
                   val r3 = row(panel)
                   btnRec = button(r3, "REGISTRA")
                   btnNav = button(r3, "NAVIGA")
+                  btnNote = button(r3, "NOTA")
                   val r4 = row(panel)
                   val btnList = button(r4, "TRACCE")
                   btnDl = button(r4, "SCARICA")
@@ -1199,6 +1258,8 @@ jobs:
                   setContentView(root)
 
                   btnNav.isEnabled = false
+                  btnNote.isEnabled = false
+                  btnNote.setOnClickListener { addNote() }
                   btnRec.setOnClickListener {
                       if (TrackStore.recording) stopRec() else startRec()
                   }
@@ -1434,6 +1495,7 @@ jobs:
                   updateCompass()
                   val s = TrackStore
                   btnRec.text = if (s.recording) "STOP" else "REGISTRA"
+                  btnNote.isEnabled = s.recording
                   val sec = s.elapsedSeconds()
                   tvTime.text = String.format(Locale.ITALY, "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
                   tvDist.text = fmt(s.distance / 1000.0, 2)
@@ -1530,16 +1592,37 @@ jobs:
               }
 
               private fun trackActions(f: File) {
-                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Rinomina", "Condividi GPX", "Elimina")
+                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook (PDF)", "Rinomina", "Condividi GPX", "Elimina")
                   Theme.dialog(this)
                       .setTitle(f.name.removeSuffix(".gpx"))
                       .setItems(items) { _, which ->
                           when (which) {
                               0 -> showTrack(f)
                               1 -> openChart(f)
-                              2 -> renameTrack(f)
-                              3 -> share(f)
+                              2 -> Roadbook.make(this, f)
+                              3 -> renameTrack(f)
+                              4 -> share(f)
                               else -> confirmDelete(f)
+                          }
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun addNote() {
+                  val et = android.widget.EditText(this)
+                  et.hint = "es. Guado, Bivio a sinistra, Cancello"
+                  et.setSingleLine(true)
+                  Theme.dialog(this)
+                      .setTitle("Aggiungi nota al roadbook")
+                      .setMessage("Il punto viene salvato nella posizione attuale.")
+                      .setView(et)
+                      .setPositiveButton("Salva punto") { _, _ ->
+                          val t = et.text.toString().trim().ifEmpty { "Punto" }
+                          if (TrackStore.addWpt(t)) {
+                              Toast.makeText(this, "Punto salvato", Toast.LENGTH_SHORT).show()
+                          } else {
+                              Toast.makeText(this, "Aspetta il segnale GPS", Toast.LENGTH_SHORT).show()
                           }
                       }
                       .setNegativeButton("Annulla", null)
@@ -1579,8 +1662,8 @@ jobs:
               }
 
               private fun memberIcon(m: Member): android.graphics.drawable.BitmapDrawable {
-                  val w = dp(90)
-                  val h = dp(58)
+                  val w = dp(150)
+                  val h = dp(74)
                   val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
                   val c = android.graphics.Canvas(bmp)
                   val pal = intArrayOf(
@@ -1588,7 +1671,9 @@ jobs:
                       Color.rgb(30, 140, 200), Color.rgb(220, 70, 150), Color.rgb(90, 90, 200), Color.rgb(20, 160, 160)
                   )
                   val stale = System.currentTimeMillis() - m.t > 60000L
-                  val col = if (stale) Color.GRAY else pal[Math.abs(m.uid.hashCode()) % pal.size]
+                  val fresh = m.msg.isNotEmpty() && System.currentTimeMillis() - m.msgT < 15L * 60L * 1000L
+                  val alarm = m.sos && fresh
+                  val col = if (alarm) Color.rgb(215, 25, 25) else if (stale) Color.GRAY else pal[Math.abs(m.uid.hashCode()) % pal.size]
                   val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
                   val cx = w / 2f
                   val cy = dp(21).toFloat()
@@ -1600,7 +1685,7 @@ jobs:
                   p.textAlign = android.graphics.Paint.Align.CENTER
                   p.isFakeBoldText = true
                   p.textSize = dp(18).toFloat()
-                  val ini = if (m.name.isNotEmpty()) m.name.substring(0, 1).uppercase() else "?"
+                  val ini = if (alarm) "!" else if (m.name.isNotEmpty()) m.name.substring(0, 1).uppercase() else "?"
                   c.drawText(ini, cx, cy + dp(6).toFloat(), p)
                   val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
                   tp.textAlign = android.graphics.Paint.Align.CENTER
@@ -1609,10 +1694,21 @@ jobs:
                   tp.style = android.graphics.Paint.Style.STROKE
                   tp.strokeWidth = dp(3).toFloat()
                   tp.color = Color.WHITE
-                  c.drawText(m.name, cx, h - dp(5).toFloat(), tp)
+                  val label = if (alarm) "SOS " + m.name else m.name
+                  c.drawText(label, cx, dp(54).toFloat(), tp)
                   tp.style = android.graphics.Paint.Style.FILL
-                  tp.color = Color.BLACK
-                  c.drawText(m.name, cx, h - dp(5).toFloat(), tp)
+                  tp.color = if (alarm) Color.rgb(215, 25, 25) else Color.BLACK
+                  c.drawText(label, cx, dp(54).toFloat(), tp)
+                  if (fresh) {
+                      val txt = if (m.msg.length > 24) m.msg.substring(0, 24) + "..." else m.msg
+                      tp.textSize = dp(11).toFloat()
+                      tp.style = android.graphics.Paint.Style.STROKE
+                      tp.color = Color.WHITE
+                      c.drawText(txt, cx, dp(68).toFloat(), tp)
+                      tp.style = android.graphics.Paint.Style.FILL
+                      tp.color = Color.rgb(20, 20, 20)
+                      c.drawText(txt, cx, dp(68).toFloat(), tp)
+                  }
                   return android.graphics.drawable.BitmapDrawable(resources, bmp)
               }
 
@@ -1631,9 +1727,9 @@ jobs:
                           val mk = Marker(map)
                           mk.position = GeoPoint(m.lat, m.lon)
                           mk.icon = memberIcon(m)
-                          mk.setAnchor(0.5f, 0.36f)
+                          mk.setAnchor(0.5f, 21f / 74f)
                           mk.title = m.name
-                          mk.snippet = ago(m.t) + ", " + fmt(m.speed * 3.6, 0) + " km/h"
+                          mk.snippet = (if (m.msg.isNotEmpty()) m.msg + " - " else "") + ago(m.t) + ", " + fmt(m.speed * 3.6, 0) + " km/h"
                           map.overlays.add(mk)
                           groupMarkers.add(mk)
                       }
@@ -1651,22 +1747,21 @@ jobs:
                       for (m in GroupStore.members) {
                           if (m.uid == mine) continue
                           n++
-                          sb.append("\u2022 ").append(m.name).append(" - ")
+                          sb.append(if (m.sos && m.msg.isNotEmpty()) "\u26A0 SOS " else "\u2022 ").append(m.name).append(" - ")
                           if (fix != null) {
                               val r = FloatArray(1)
                               Location.distanceBetween(fix.latitude, fix.longitude, m.lat, m.lon, r)
                               sb.append(if (r[0] >= 1000f) fmt(r[0] / 1000.0, 1) + " km" else r[0].toInt().toString() + " m").append(" - ")
                           }
                           sb.append(ago(m.t)).append("\n")
+                          if (m.msg.isNotEmpty() && System.currentTimeMillis() - m.msgT < 15L * 60L * 1000L) sb.append("   \"").append(m.msg).append("\"\n")
                       }
                       if (n == 0) sb.append("Nessun altro partecipante per ora.")
+                      if (GroupStore.myMsg.isNotEmpty()) sb.append("\nIl tuo messaggio: ").append(GroupStore.myMsg)
                       Theme.dialog(this)
                           .setTitle("Gruppo")
                           .setMessage(sb.toString())
-                          .setPositiveButton("Esci dal gruppo") { _, _ ->
-                              stopService(Intent(this, GroupService::class.java))
-                              Toast.makeText(this, "Hai lasciato il gruppo", Toast.LENGTH_SHORT).show()
-                          }
+                          .setPositiveButton("Messaggi / SOS") { _, _ -> groupMenu() }
                           .setNeutralButton("Mostra tutti") { _, _ -> showAllMembers() }
                           .setNegativeButton("Chiudi", null)
                           .show()
@@ -1724,6 +1819,58 @@ jobs:
                               i.putExtra("url", url)
                               startForegroundService(i)
                               Toast.makeText(this, "Condivisione attiva nel gruppo " + cd, Toast.LENGTH_LONG).show()
+                          }
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun sendGroupMsg(text: String, sos: Boolean) {
+                  GroupStore.myMsg = text
+                  GroupStore.mySos = sos
+                  GroupStore.myMsgT = if (text.isEmpty() && !sos) 0L else System.currentTimeMillis()
+                  GroupStore.dirty = true
+                  Toast.makeText(
+                      this,
+                      if (text.isEmpty() && !sos) "Messaggio cancellato" else "Inviato al gruppo",
+                      Toast.LENGTH_SHORT
+                  ).show()
+              }
+
+              private fun groupMenu() {
+                  val msgs = arrayOf(
+                      "Mi fermo un attimo",
+                      "Aspettatemi",
+                      "Tutto ok",
+                      "Problema meccanico",
+                      "Strada bloccata",
+                      "Sono bloccato, serve aiuto"
+                  )
+                  val items = ArrayList<String>()
+                  for (x in msgs) items.add(x)
+                  items.add("SOS - EMERGENZA")
+                  items.add("Cancella il mio messaggio / SOS")
+                  items.add("Esci dal gruppo")
+                  Theme.dialog(this)
+                      .setTitle("Messaggio al gruppo")
+                      .setItems(items.toTypedArray()) { _, which ->
+                          when {
+                              which < msgs.size -> sendGroupMsg(msgs[which], false)
+                              which == msgs.size -> {
+                                  Theme.dialog(this)
+                                      .setTitle("Inviare SOS?")
+                                      .setMessage("Tutto il gruppo riceve un avviso con la tua posizione.")
+                                      .setPositiveButton("Invia SOS") { _, _ -> sendGroupMsg("SOS: serve aiuto", true) }
+                                      .setNegativeButton("Annulla", null)
+                                      .show()
+                              }
+                              which == msgs.size + 1 -> sendGroupMsg("", false)
+                              else -> {
+                                  stopService(Intent(this, GroupService::class.java))
+                                  GroupStore.myMsg = ""
+                                  GroupStore.mySos = false
+                                  Toast.makeText(this, "Hai lasciato il gruppo", Toast.LENGTH_SHORT).show()
+                              }
                           }
                       }
                       .setNegativeButton("Annulla", null)
@@ -1862,6 +2009,442 @@ jobs:
                   (getSystemService(Context.SENSOR_SERVICE) as android.hardware.SensorManager).unregisterListener(sensorL)
                   map.onPause()
                   super.onPause()
+              }
+          }
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/Roadbook.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.graphics.pdf.PdfDocument
+          import android.widget.Toast
+          import androidx.core.content.FileProvider
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class RbEntry(val kind: Int, val idx: Int, val turn: Double, val text: String, val heading: Double)
+
+          class RbResult(val file: File, val count: Int)
+
+          object Roadbook {
+
+              private fun bearing(x1: Double, y1: Double, x2: Double, y2: Double): Double {
+                  var b = Math.toDegrees(Math.atan2(x2 - x1, y2 - y1))
+                  if (b < 0) b += 360.0
+                  return b
+              }
+
+              private fun norm(a: Double): Double {
+                  var d = a % 360.0
+                  if (d > 180.0) d -= 360.0
+                  if (d <= -180.0) d += 360.0
+                  return d
+              }
+
+              private fun cardinal(h: Double): String {
+                  val n = arrayOf("N", "NE", "E", "SE", "S", "SO", "O", "NO")
+                  return n[(((h + 22.5) % 360.0) / 45.0).toInt() % 8]
+              }
+
+              private fun km(m: Double): String = String.format(Locale.ITALY, "%.1f", m / 1000.0)
+
+              fun entries(d: TrackData): List<RbEntry> {
+                  val n = d.n
+                  val lat0 = d.lat[0]
+                  val lon0 = d.lon[0]
+                  val kx = Math.cos(Math.toRadians(lat0)) * 111320.0
+                  val x = DoubleArray(n)
+                  val y = DoubleArray(n)
+                  for (i in 0 until n) {
+                      x[i] = (d.lon[i] - lon0) * kx
+                      y[i] = (d.lat[i] - lat0) * 110540.0
+                  }
+                  val keep = BooleanArray(n)
+                  keep[0] = true
+                  keep[n - 1] = true
+                  val stack = ArrayList<IntArray>()
+                  stack.add(intArrayOf(0, n - 1))
+                  while (stack.isNotEmpty()) {
+                      val s = stack.removeAt(stack.size - 1)
+                      val a = s[0]
+                      val b = s[1]
+                      if (b <= a + 1) continue
+                      var md = -1.0
+                      var mi = -1
+                      val dx = x[b] - x[a]
+                      val dy = y[b] - y[a]
+                      val len = Math.hypot(dx, dy)
+                      for (i in a + 1 until b) {
+                          val dd = if (len < 1e-6) Math.hypot(x[i] - x[a], y[i] - y[a])
+                          else Math.abs(dy * (x[i] - x[a]) - dx * (y[i] - y[a])) / len
+                          if (dd > md) {
+                              md = dd
+                              mi = i
+                          }
+                      }
+                      if (md > 15.0 && mi > 0) {
+                          keep[mi] = true
+                          stack.add(intArrayOf(a, mi))
+                          stack.add(intArrayOf(mi, b))
+                      }
+                  }
+                  val vs = ArrayList<Int>()
+                  for (i in 0 until n) if (keep[i]) vs.add(i)
+
+                  val list = ArrayList<RbEntry>()
+                  var h0 = 0
+                  while (h0 < n - 1 && d.dist[h0] < 30.0) h0++
+                  list.add(RbEntry(0, 0, 0.0, "PARTENZA", bearing(x[0], y[0], x[h0], y[h0])))
+                  var lastTurn = 0.0
+                  for (k in 1 until vs.size - 1) {
+                      val a = vs[k - 1]
+                      val b = vs[k]
+                      val c = vs[k + 1]
+                      val lin = d.dist[b] - d.dist[a]
+                      val lout = d.dist[c] - d.dist[b]
+                      if (lin < 20.0 || lout < 20.0) continue
+                      val bin = bearing(x[a], y[a], x[b], y[b])
+                      val bout = bearing(x[b], y[b], x[c], y[c])
+                      val t = norm(bout - bin)
+                      if (Math.abs(t) < 40.0) continue
+                      if (d.dist[b] - lastTurn < 40.0) continue
+                      val sd = if (t > 0) "destra" else "sinistra"
+                      val at = Math.abs(t)
+                      val label = if (at < 70.0) "Svolta leggera a " + sd
+                      else if (at < 120.0) "Svolta a " + sd
+                      else if (at < 165.0) "Curva stretta a " + sd
+                      else "Inversione a U"
+                      list.add(RbEntry(1, b, t, label, bout))
+                      lastTurn = d.dist[b]
+                  }
+                  for (w in d.wpts) {
+                      var bi = 0
+                      var bd = Double.MAX_VALUE
+                      for (i in 0 until n) {
+                          val dx = (w.lon - lon0) * kx - x[i]
+                          val dy = (w.lat - lat0) * 110540.0 - y[i]
+                          val dd = dx * dx + dy * dy
+                          if (dd < bd) {
+                              bd = dd
+                              bi = i
+                          }
+                      }
+                      val a = maxOf(0, bi - 3)
+                      val b = minOf(n - 1, bi + 3)
+                      val hd = if (a == b) 0.0 else bearing(x[a], y[a], x[b], y[b])
+                      list.add(RbEntry(2, bi, 0.0, if (w.text.isEmpty()) "Punto" else w.text, hd))
+                  }
+                  val e0 = maxOf(0, n - 6)
+                  list.add(RbEntry(3, n - 1, 0.0, "ARRIVO", bearing(x[e0], y[e0], x[n - 1], y[n - 1])))
+                  val sorted = list.sortedBy { it.idx }
+                  return sorted
+              }
+
+              private fun wrap(s: String, p: Paint, w: Float): List<String> {
+                  val out = ArrayList<String>()
+                  var line = ""
+                  for (word in s.split(" ")) {
+                      val t = if (line.isEmpty()) word else line + " " + word
+                      if (p.measureText(t) <= w || line.isEmpty()) {
+                          line = t
+                      } else {
+                          out.add(line)
+                          line = word
+                      }
+                  }
+                  if (line.isNotEmpty()) out.add(line)
+                  return out
+              }
+
+              private fun tulip(c: Canvas, cx: Float, cy: Float, e: RbEntry, p: Paint) {
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = 1f
+                  p.color = Color.rgb(170, 170, 170)
+                  c.drawRect(cx - 21f, cy - 21f, cx + 21f, cy + 21f, p)
+                  if (e.kind == 0 || e.kind == 3) {
+                      p.style = Paint.Style.FILL
+                      p.color = if (e.kind == 0) Color.rgb(45, 122, 76) else Color.rgb(25, 37, 27)
+                      c.drawCircle(cx, cy, 14f, p)
+                      p.color = Color.WHITE
+                      p.textAlign = Paint.Align.CENTER
+                      p.textSize = 14f
+                      p.typeface = Typeface.DEFAULT_BOLD
+                      c.drawText(if (e.kind == 0) "S" else "F", cx, cy + 5f, p)
+                  } else if (e.kind == 2) {
+                      val d = Path()
+                      d.moveTo(cx, cy - 15f)
+                      d.lineTo(cx + 15f, cy)
+                      d.lineTo(cx, cy + 15f)
+                      d.lineTo(cx - 15f, cy)
+                      d.close()
+                      p.style = Paint.Style.FILL
+                      p.color = Color.rgb(240, 146, 74)
+                      c.drawPath(d, p)
+                      p.color = Color.WHITE
+                      p.textAlign = Paint.Align.CENTER
+                      p.textSize = 15f
+                      p.typeface = Typeface.DEFAULT_BOLD
+                      c.drawText("!", cx, cy + 5.5f, p)
+                  } else {
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 3f
+                      p.color = Color.rgb(25, 37, 27)
+                      c.drawLine(cx, cy + 17f, cx, cy, p)
+                      c.save()
+                      c.rotate(e.turn.toFloat(), cx, cy)
+                      c.drawLine(cx, cy, cx, cy - 11f, p)
+                      val h = Path()
+                      h.moveTo(cx, cy - 18f)
+                      h.lineTo(cx - 7f, cy - 8f)
+                      h.lineTo(cx + 7f, cy - 8f)
+                      h.close()
+                      p.style = Paint.Style.FILL
+                      c.drawPath(h, p)
+                      c.restore()
+                  }
+                  p.typeface = Typeface.DEFAULT
+                  p.textAlign = Paint.Align.LEFT
+              }
+
+              fun build(ctx: Context, gpx: File): RbResult? {
+                  val d = GpxReader.read(gpx) ?: return null
+                  val es = entries(d)
+                  val doc = PdfDocument()
+                  val pw = 595
+                  val ph = 842
+                  val m = 36f
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  var pageNo = 1
+                  var page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+                  var c = page.canvas
+                  var y = m
+
+                  val title = gpx.name.removeSuffix(".gpx")
+                  p.color = Color.rgb(25, 37, 27)
+                  p.textSize = 22f
+                  p.typeface = Typeface.DEFAULT_BOLD
+                  c.drawText("ROADBOOK  " + title, m, y + 20f, p)
+                  y += 30f
+                  p.typeface = Typeface.DEFAULT
+                  p.textSize = 11f
+                  p.color = Color.DKGRAY
+                  val sb = StringBuilder()
+                  sb.append("Distanza ").append(km(d.total)).append(" km")
+                  if (d.duration > 0L) {
+                      sb.append("   Durata ").append(String.format(Locale.ITALY, "%d:%02d:%02d", d.duration / 3600, (d.duration % 3600) / 60, d.duration % 60))
+                  }
+                  if (d.hasEle) {
+                      sb.append("   Salita ").append(d.ascent.toInt()).append(" m   Discesa ").append(d.descent.toInt())
+                      sb.append(" m   Quota max ").append(d.maxAlt.toInt()).append(" m")
+                  }
+                  c.drawText(sb.toString(), m, y + 10f, p)
+                  y += 16f
+                  if (d.time[0] > 0L) {
+                      c.drawText(SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.ITALY).format(Date(d.time[0])) + "   -   creato con Xplor3", m, y + 10f, p)
+                      y += 16f
+                  }
+                  y += 6f
+
+                  // mappa
+                  val mw = pw - 2 * m
+                  val mh = 190f
+                  p.style = Paint.Style.FILL
+                  p.color = Color.rgb(232, 238, 230)
+                  c.drawRect(RectF(m, y, m + mw, y + mh), p)
+                  var minLat = d.lat[0]
+                  var maxLat = d.lat[0]
+                  var minLon = d.lon[0]
+                  var maxLon = d.lon[0]
+                  for (i in 0 until d.n) {
+                      if (d.lat[i] < minLat) minLat = d.lat[i]
+                      if (d.lat[i] > maxLat) maxLat = d.lat[i]
+                      if (d.lon[i] < minLon) minLon = d.lon[i]
+                      if (d.lon[i] > maxLon) maxLon = d.lon[i]
+                  }
+                  val k = Math.cos(Math.toRadians((minLat + maxLat) / 2.0))
+                  val wd = maxOf((maxLon - minLon) * k, 1e-6)
+                  val hd = maxOf(maxLat - minLat, 1e-6)
+                  val pad = 18f
+                  val sc = minOf((mw - 2 * pad) / wd, (mh - 2 * pad) / hd).toFloat()
+                  val ox = m + (mw - (wd * sc).toFloat()) / 2f
+                  val oy = y + (mh - (hd * sc).toFloat()) / 2f
+                  fun px(i: Int): Float = ox + ((d.lon[i] - minLon) * k * sc).toFloat()
+                  fun py(i: Int): Float = oy + (hd * sc).toFloat() - ((d.lat[i] - minLat) * sc).toFloat()
+                  val path = Path()
+                  for (i in 0 until d.n) {
+                      if (i == 0) path.moveTo(px(i), py(i)) else path.lineTo(px(i), py(i))
+                  }
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = 2.5f
+                  p.color = Color.rgb(240, 146, 74)
+                  p.strokeJoin = Paint.Join.ROUND
+                  c.drawPath(path, p)
+                  p.style = Paint.Style.FILL
+                  p.textAlign = Paint.Align.CENTER
+                  p.textSize = 7f
+                  for ((ei, e) in es.withIndex()) {
+                      val cx = px(e.idx)
+                      val cy = py(e.idx)
+                      p.color = if (e.kind == 0) Color.rgb(45, 122, 76) else if (e.kind == 3) Color.rgb(25, 37, 27) else if (e.kind == 2) Color.rgb(200, 100, 20) else Color.rgb(30, 80, 160)
+                      if (es.size <= 60) {
+                          c.drawCircle(cx, cy, 6.5f, p)
+                          p.color = Color.WHITE
+                          c.drawText((ei + 1).toString(), cx, cy + 2.5f, p)
+                      } else {
+                          c.drawCircle(cx, cy, 3f, p)
+                      }
+                  }
+                  p.textAlign = Paint.Align.LEFT
+                  y += mh + 14f
+
+                  fun header(cv: Canvas, yy: Float): Float {
+                      p.style = Paint.Style.FILL
+                      p.color = Color.rgb(25, 37, 27)
+                      cv.drawRect(RectF(m, yy, pw - m, yy + 20f), p)
+                      p.color = Color.WHITE
+                      p.textSize = 9f
+                      p.typeface = Typeface.DEFAULT_BOLD
+                      cv.drawText("N", m + 6f, yy + 13.5f, p)
+                      cv.drawText("KM", m + 34f, yy + 13.5f, p)
+                      cv.drawText("PARZ.", m + 84f, yy + 13.5f, p)
+                      cv.drawText("DIREZIONE", m + 132f, yy + 13.5f, p)
+                      cv.drawText("INDICAZIONE", m + 190f, yy + 13.5f, p)
+                      cv.drawText("RUMB.", m + 392f, yy + 13.5f, p)
+                      cv.drawText("QUOTA", m + 450f, yy + 13.5f, p)
+                      p.typeface = Typeface.DEFAULT
+                      return yy + 20f
+                  }
+
+                  fun footer(cv: Canvas, no: Int) {
+                      p.style = Paint.Style.FILL
+                      p.color = Color.GRAY
+                      p.textSize = 9f
+                      cv.drawText("Xplor3 roadbook - pagina " + no, m, ph - 20f, p)
+                  }
+
+                  y = header(c, y)
+                  var prevIdx = 0
+                  for ((ei, e) in es.withIndex()) {
+                      val lines = wrap(
+                          if (e.kind == 2) "NOTA: " + e.text else e.text,
+                          p.also { it.textSize = 11f; it.typeface = Typeface.DEFAULT_BOLD },
+                          190f
+                      )
+                      val rh = maxOf(48f, lines.size * 14f + 14f)
+                      if (y + rh > ph - 40f) {
+                          footer(c, pageNo)
+                          doc.finishPage(page)
+                          pageNo++
+                          page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+                          c = page.canvas
+                          y = header(c, m)
+                      }
+                      if (ei % 2 == 1) {
+                          p.style = Paint.Style.FILL
+                          p.color = Color.rgb(244, 247, 243)
+                          c.drawRect(RectF(m, y, pw - m, y + rh), p)
+                      }
+                      p.style = Paint.Style.FILL
+                      p.color = Color.rgb(25, 37, 27)
+                      p.typeface = Typeface.DEFAULT_BOLD
+                      p.textSize = 12f
+                      c.drawText((ei + 1).toString(), m + 6f, y + rh / 2f + 4f, p)
+                      p.typeface = Typeface.DEFAULT
+                      p.textSize = 11f
+                      c.drawText(km(d.dist[e.idx]), m + 34f, y + rh / 2f + 4f, p)
+                      p.color = Color.DKGRAY
+                      c.drawText(if (ei == 0) "-" else "+" + km(d.dist[e.idx] - d.dist[prevIdx]), m + 84f, y + rh / 2f + 4f, p)
+                      tulip(c, m + 150f, y + rh / 2f, e, p)
+                      p.style = Paint.Style.FILL
+                      p.color = Color.rgb(25, 37, 27)
+                      p.typeface = Typeface.DEFAULT_BOLD
+                      p.textSize = 11f
+                      var ty = y + rh / 2f - (lines.size - 1) * 7f + 4f
+                      for (ln in lines) {
+                          c.drawText(ln, m + 190f, ty, p)
+                          ty += 14f
+                      }
+                      p.typeface = Typeface.DEFAULT
+                      p.color = Color.DKGRAY
+                      if (e.kind != 3) {
+                          c.drawText(cardinal(e.heading) + " " + e.heading.toInt() + "°", m + 392f, y + rh / 2f + 4f, p)
+                      }
+                      if (d.hasEle) c.drawText(d.alt[e.idx].toInt().toString() + " m", m + 450f, y + rh / 2f + 4f, p)
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 0.5f
+                      p.color = Color.rgb(200, 205, 198)
+                      c.drawLine(m, y + rh, pw - m, y + rh, p)
+                      y += rh
+                      prevIdx = e.idx
+                  }
+                  footer(c, pageNo)
+                  doc.finishPage(page)
+
+                  val dir = File(ctx.filesDir, "roadbooks")
+                  dir.mkdirs()
+                  val out = File(dir, title + "_roadbook.pdf")
+                  val fos = FileOutputStream(out)
+                  try {
+                      doc.writeTo(fos)
+                  } finally {
+                      fos.close()
+                      doc.close()
+                  }
+                  return RbResult(out, es.size)
+              }
+
+              private fun uri(ctx: Context, f: File) = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+
+              fun make(act: Activity, gpx: File) {
+                  Toast.makeText(act, "Creo il roadbook...", Toast.LENGTH_SHORT).show()
+                  Thread {
+                      val r = try {
+                          build(act, gpx)
+                      } catch (e: Exception) {
+                          null
+                      }
+                      act.runOnUiThread {
+                          if (r == null) {
+                              Toast.makeText(act, "Impossibile creare il roadbook", Toast.LENGTH_LONG).show()
+                          } else {
+                              Theme.dialog(act)
+                                  .setTitle("Roadbook pronto")
+                                  .setMessage(r.file.name + "\n" + r.count + " indicazioni (partenza, svolte, note, arrivo)")
+                                  .setPositiveButton("Apri") { _, _ ->
+                                      try {
+                                          val i = Intent(Intent.ACTION_VIEW)
+                                          i.setDataAndType(uri(act, r.file), "application/pdf")
+                                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                          act.startActivity(i)
+                                      } catch (e: ActivityNotFoundException) {
+                                          Toast.makeText(act, "Nessuna app per aprire i PDF: usa Condividi", Toast.LENGTH_LONG).show()
+                                      }
+                                  }
+                                  .setNeutralButton("Condividi") { _, _ ->
+                                      val i = Intent(Intent.ACTION_SEND)
+                                      i.type = "application/pdf"
+                                      i.putExtra(Intent.EXTRA_STREAM, uri(act, r.file))
+                                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                      act.startActivity(Intent.createChooser(i, "Condividi roadbook"))
+                                  }
+                                  .setNegativeButton("Chiudi", null)
+                                  .show()
+                          }
+                      }
+                  }.start()
               }
           }
           SENTIERO_EOF
@@ -2093,6 +2676,8 @@ jobs:
           import java.util.Locale
           import java.util.TimeZone
 
+          class Wpt(val lat: Double, val lon: Double, val time: Long, val text: String)
+
           class TrackData(val lat: DoubleArray, val lon: DoubleArray, ele: DoubleArray, val time: LongArray) {
               val n: Int = lat.size
               val dist = DoubleArray(n)
@@ -2106,6 +2691,7 @@ jobs:
               var maxSpeed = 0.0
               var duration = 0L
               var moving = 0.0
+              var wpts: List<Wpt> = emptyList()
 
               val total: Double
                   get() = dist[n - 1]
@@ -2193,6 +2779,7 @@ jobs:
                   val lo = ArrayList<Double>()
                   val el = ArrayList<Double>()
                   val tm = ArrayList<Long>()
+                  val wl = ArrayList<Wpt>()
                   val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
                   fmt.timeZone = TimeZone.getTimeZone("UTC")
                   val parser = Xml.newPullParser()
@@ -2204,11 +2791,23 @@ jobs:
                       var curEle = Double.NaN
                       var curTime = 0L
                       var inPt = false
+                      var inW = false
+                      var wLat = 0.0
+                      var wLon = 0.0
+                      var wName = ""
+                      var wTime = 0L
                       var tag = ""
                       var ev = parser.eventType
                       while (ev != XmlPullParser.END_DOCUMENT) {
                           if (ev == XmlPullParser.START_TAG) {
                               tag = parser.name
+                              if (tag == "wpt") {
+                                  inW = true
+                                  wLat = parser.getAttributeValue(null, "lat")?.toDoubleOrNull() ?: 0.0
+                                  wLon = parser.getAttributeValue(null, "lon")?.toDoubleOrNull() ?: 0.0
+                                  wName = ""
+                                  wTime = 0L
+                              }
                               if (tag == "trkpt") {
                                   inPt = true
                                   curLat = parser.getAttributeValue(null, "lat")?.toDoubleOrNull() ?: 0.0
@@ -2217,6 +2816,18 @@ jobs:
                                   curTime = 0L
                               }
                           } else if (ev == XmlPullParser.TEXT) {
+                              if (inW) {
+                                  val t = parser.text.trim()
+                                  if (tag == "name") {
+                                      wName = t
+                                  } else if (tag == "time") {
+                                      try {
+                                          wTime = fmt.parse(t)?.time ?: 0L
+                                      } catch (e: Exception) {
+                                          wTime = 0L
+                                      }
+                                  }
+                              }
                               if (inPt) {
                                   val t = parser.text.trim()
                                   if (tag == "ele") {
@@ -2230,6 +2841,10 @@ jobs:
                                   }
                               }
                           } else if (ev == XmlPullParser.END_TAG) {
+                              if (parser.name == "wpt") {
+                                  wl.add(Wpt(wLat, wLon, wTime, wName))
+                                  inW = false
+                              }
                               if (parser.name == "trkpt") {
                                   la.add(curLat)
                                   lo.add(curLon)
@@ -2247,7 +2862,9 @@ jobs:
                       stream.close()
                   }
                   if (la.size < 2) return null
-                  return TrackData(la.toDoubleArray(), lo.toDoubleArray(), el.toDoubleArray(), tm.toLongArray())
+                  val td = TrackData(la.toDoubleArray(), lo.toDoubleArray(), el.toDoubleArray(), tm.toLongArray())
+                  td.wpts = wl
+                  return td
               }
           }
           SENTIERO_EOF
@@ -2361,6 +2978,7 @@ jobs:
 
           object TrackStore {
               val points = ArrayList<Pt>()
+              val wpts = ArrayList<Wpt>()
               var recording = false
               var distance = 0.0
               var ascent = 0.0
@@ -2372,6 +2990,7 @@ jobs:
 
               fun reset() {
                   points.clear()
+                  wpts.clear()
                   distance = 0.0
                   ascent = 0.0
                   lastSpeed = 0.0
@@ -2416,6 +3035,15 @@ jobs:
                   listener?.invoke()
               }
 
+              fun addWpt(text: String): Boolean {
+                  if (points.isEmpty()) return false
+                  val p = points[points.size - 1]
+                  wpts.add(Wpt(p.lat, p.lon, System.currentTimeMillis(), text))
+                  return true
+              }
+
+              private fun esc(s: String): String = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
               fun elapsedSeconds(): Long {
                   if (startTime == 0L) return 0L
                   val end = if (recording) System.currentTimeMillis() else endTime
@@ -2432,6 +3060,10 @@ jobs:
                   val sb = StringBuilder()
                   sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
                   sb.append("<gpx version=\"1.1\" creator=\"Xplor3\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+                  for (w in wpts) {
+                      sb.append("<wpt lat=\"").append(w.lat).append("\" lon=\"").append(w.lon).append("\"><time>")
+                      sb.append(iso(w.time)).append("</time><name>").append(esc(w.text)).append("</name></wpt>\n")
+                  }
                   sb.append("<trk><name>").append(name).append("</name><trkseg>\n")
                   for (p in points) {
                       sb.append("<trkpt lat=\"").append(p.lat).append("\" lon=\"").append(p.lon).append("\">")
@@ -2479,6 +3111,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <paths>
               <files-path name="tracks" path="tracks/" />
+              <files-path name="roadbooks" path="roadbooks/" />
           </paths>
           SENTIERO_EOF
           cat > build.gradle.kts <<'SENTIERO_EOF'
