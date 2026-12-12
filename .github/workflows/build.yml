@@ -34,8 +34,8 @@ jobs:
                   applicationId = "it.sentiero.tracker"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 15
-                  versionName = "2.4"
+                  versionCode = 18
+                  versionName = "2.7"
               }
 
               signingConfigs {
@@ -108,6 +108,11 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".RoadbookActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensor" />
 
                   <activity
                       android:name=".ChartActivity"
@@ -284,9 +289,9 @@ jobs:
                   }
 
                   val rbBtn = Button(this)
-                  rbBtn.text = "ROADBOOK (PDF)"
+                  rbBtn.text = "ROADBOOK"
                   Theme.button(rbBtn)
-                  rbBtn.setOnClickListener { Roadbook.make(this, File(path)) }
+                  rbBtn.setOnClickListener { startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", path)) }
                   val rlp2 = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
                   rlp2.topMargin = dp(20)
                   root.addView(rbBtn, rlp2)
@@ -762,6 +767,57 @@ jobs:
           }
           SENTIERO_EOF
           mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/Geo.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.content.Context
+          import android.location.Location
+          import android.location.LocationManager
+          import android.location.OnNmeaMessageListener
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+
+          object Geo {
+              @Volatile private var msl = Double.NaN
+              @Volatile private var mslTime = 0L
+              private var started = false
+
+              private val listener = OnNmeaMessageListener { message, _ ->
+                  try {
+                      if (message.length > 10 && message.startsWith("$") && message.substring(3, 6) == "GGA") {
+                          val f = message.split(",")
+                          if (f.size > 10 && f[6] != "0" && f[6].isNotEmpty()) {
+                              val a = f[9].toDoubleOrNull()
+                              if (a != null) {
+                                  msl = a
+                                  mslTime = System.currentTimeMillis()
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+              }
+
+              fun start(ctx: Context) {
+                  if (started) return
+                  try {
+                      val lm = ctx.applicationContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                      lm.addNmeaListener(listener, Handler(Looper.getMainLooper()))
+                      started = true
+                  } catch (e: Exception) {
+                  }
+              }
+
+              fun altitude(l: Location?): Double? {
+                  if (l == null) return null
+                  if (!msl.isNaN() && System.currentTimeMillis() - mslTime < 5000L) return msl
+                  if (Build.VERSION.SDK_INT >= 34 && l.hasMslAltitude()) return l.mslAltitudeMeters
+                  return if (l.hasAltitude()) l.altitude else null
+              }
+          }
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
           cat > app/src/main/java/it/sentiero/tracker/GroupService.kt <<'SENTIERO_EOF'
           package it.sentiero.tracker
 
@@ -1218,7 +1274,16 @@ jobs:
                   map.overlays.add(MapEventsOverlay(object : MapEventsReceiver {
                       override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean = false
                       override fun longPressHelper(p: GeoPoint?): Boolean {
-                          if (p != null) setDest(p)
+                          if (p != null) {
+                              runOnUiThread {
+                                  Theme.dialog(this@MainActivity)
+                                      .setTitle("Impostare la destinazione qui?")
+                                      .setMessage("La registrazione non viene interrotta.")
+                                      .setPositiveButton("Imposta") { _, _ -> setDest(p) }
+                                      .setNegativeButton("Annulla", null)
+                                      .show()
+                              }
+                          }
                           return true
                       }
                   }))
@@ -1263,7 +1328,18 @@ jobs:
                   btnRec.setOnClickListener {
                       if (TrackStore.recording) stopRec() else startRec()
                   }
-                  btnNav.setOnClickListener { navigate() }
+                  btnNav.setOnClickListener {
+                      if (TrackStore.recording) {
+                          Theme.dialog(this)
+                              .setTitle("Aprire la navigazione?")
+                              .setMessage("Si apre Google Maps. La registrazione di Xplor3 continua in background: poi torna qui dalle app recenti.")
+                              .setPositiveButton("Apri") { _, _ -> navigate() }
+                              .setNegativeButton("Annulla", null)
+                              .show()
+                      } else {
+                          navigate()
+                      }
+                  }
                   btnList.setOnClickListener { showTracks() }
                   btnDl.setOnClickListener { downloadArea() }
                   btnGroup.setOnClickListener { showGroup() }
@@ -1315,6 +1391,7 @@ jobs:
 
               private fun enableMe() {
                   if (me != null || !hasLoc()) return
+                  Geo.start(this)
                   val o = MyLocationNewOverlay(GpsMyLocationProvider(this), map)
                   o.enableMyLocation()
                   o.enableFollowLocation()
@@ -1356,6 +1433,8 @@ jobs:
                   }
                   askBattery()
                   TrackStore.reset()
+                  getSharedPreferences("xplor3", Context.MODE_PRIVATE).edit()
+                      .putBoolean("rec_active", true).putLong("rec_start", TrackStore.startTime).apply()
                   drawnCount = -1
                   startForegroundService(Intent(this, TrackService::class.java))
                   window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1364,6 +1443,7 @@ jobs:
               }
 
               private fun stopRec() {
+                  getSharedPreferences("xplor3", Context.MODE_PRIVATE).edit().putBoolean("rec_active", false).apply()
                   stopService(Intent(this, TrackService::class.java))
                   window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                   handler.postDelayed({
@@ -1512,8 +1592,8 @@ jobs:
                   val last = if (s.points.isEmpty()) null else s.points[s.points.size - 1]
                   if (s.recording && last?.ele != null) {
                       tvAlt.text = fmt(last.ele, 0)
-                  } else if (fresh && live!!.hasAltitude()) {
-                      tvAlt.text = fmt(live.altitude, 0)
+                  } else if (fresh && Geo.altitude(live) != null) {
+                      tvAlt.text = fmt(Geo.altitude(live)!!, 0)
                   } else if (last?.ele != null) {
                       tvAlt.text = fmt(last.ele, 0)
                   } else {
@@ -1592,14 +1672,14 @@ jobs:
               }
 
               private fun trackActions(f: File) {
-                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook (PDF)", "Rinomina", "Condividi GPX", "Elimina")
+                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook", "Rinomina", "Condividi GPX", "Elimina")
                   Theme.dialog(this)
                       .setTitle(f.name.removeSuffix(".gpx"))
                       .setItems(items) { _, which ->
                           when (which) {
                               0 -> showTrack(f)
                               1 -> openChart(f)
-                              2 -> Roadbook.make(this, f)
+                              2 -> startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", f.absolutePath))
                               3 -> renameTrack(f)
                               4 -> share(f)
                               else -> confirmDelete(f)
@@ -2054,12 +2134,12 @@ jobs:
                   return d
               }
 
-              private fun cardinal(h: Double): String {
+              fun cardinal(h: Double): String {
                   val n = arrayOf("N", "NE", "E", "SE", "S", "SO", "O", "NO")
                   return n[(((h + 22.5) % 360.0) / 45.0).toInt() % 8]
               }
 
-              private fun km(m: Double): String = String.format(Locale.ITALY, "%.1f", m / 1000.0)
+              fun km(m: Double): String = String.format(Locale.ITALY, "%.1f", m / 1000.0)
 
               fun entries(d: TrackData): List<RbEntry> {
                   val n = d.n
@@ -2169,14 +2249,14 @@ jobs:
                   return out
               }
 
-              private fun tulip(c: Canvas, cx: Float, cy: Float, e: RbEntry, p: Paint) {
+              fun tulip(c: Canvas, cx: Float, cy: Float, e: RbEntry, p: Paint, ink: Int = Color.rgb(25, 37, 27)) {
                   p.style = Paint.Style.STROKE
                   p.strokeWidth = 1f
                   p.color = Color.rgb(170, 170, 170)
                   c.drawRect(cx - 21f, cy - 21f, cx + 21f, cy + 21f, p)
                   if (e.kind == 0 || e.kind == 3) {
                       p.style = Paint.Style.FILL
-                      p.color = if (e.kind == 0) Color.rgb(45, 122, 76) else Color.rgb(25, 37, 27)
+                      p.color = if (e.kind == 0) Color.rgb(45, 122, 76) else Color.rgb(90, 100, 95)
                       c.drawCircle(cx, cy, 14f, p)
                       p.color = Color.WHITE
                       p.textAlign = Paint.Align.CENTER
@@ -2201,7 +2281,7 @@ jobs:
                   } else {
                       p.style = Paint.Style.STROKE
                       p.strokeWidth = 3f
-                      p.color = Color.rgb(25, 37, 27)
+                      p.color = ink
                       c.drawLine(cx, cy + 17f, cx, cy, p)
                       c.save()
                       c.rotate(e.turn.toFloat(), cx, cy)
@@ -2406,6 +2486,78 @@ jobs:
                   return RbResult(out, es.size)
               }
 
+              private fun gesc(s: String): String =
+                  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+              fun exportGpx(ctx: Context, gpx: File): File? {
+                  val d = GpxReader.read(gpx) ?: return null
+                  val es = entries(d)
+                  val title = gpx.name.removeSuffix(".gpx")
+                  val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                  fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+                  val sb = StringBuilder()
+                  sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+                  sb.append("<gpx version=\"1.1\" creator=\"Xplor3\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+                  sb.append("<metadata><name>").append(gesc(title)).append(" roadbook</name></metadata>\n")
+                  val names = ArrayList<String>()
+                  val descs = ArrayList<String>()
+                  var prev = 0
+                  for ((i, e) in es.withIndex()) {
+                      val label = if (e.kind == 2) "NOTA: " + e.text else e.text
+                      names.add((i + 1).toString() + " - " + label)
+                      val ds = StringBuilder("km " + km(d.dist[e.idx]))
+                      if (i > 0) ds.append(" (+").append(km(d.dist[e.idx] - d.dist[prev])).append(")")
+                      if (e.kind != 3) ds.append(", rumbo ").append(cardinal(e.heading)).append(" ").append(e.heading.toInt()).append("\u00B0")
+                      descs.add(ds.toString())
+                      prev = e.idx
+                  }
+                  for ((i, e) in es.withIndex()) {
+                      sb.append("<wpt lat=\"").append(d.lat[e.idx]).append("\" lon=\"").append(d.lon[e.idx]).append("\">")
+                      if (d.hasEle) sb.append("<ele>").append(d.alt[e.idx]).append("</ele>")
+                      sb.append("<name>").append(gesc(names[i])).append("</name><desc>").append(gesc(descs[i]))
+                      sb.append("</desc><sym>Flag, Blue</sym></wpt>\n")
+                  }
+                  sb.append("<rte><name>").append(gesc(title)).append(" roadbook</name>\n")
+                  for ((i, e) in es.withIndex()) {
+                      sb.append("<rtept lat=\"").append(d.lat[e.idx]).append("\" lon=\"").append(d.lon[e.idx]).append("\"><name>")
+                      sb.append(gesc(names[i])).append("</name><desc>").append(gesc(descs[i])).append("</desc></rtept>\n")
+                  }
+                  sb.append("</rte>\n<trk><name>").append(gesc(title)).append("</name><trkseg>\n")
+                  for (i in 0 until d.n) {
+                      sb.append("<trkpt lat=\"").append(d.lat[i]).append("\" lon=\"").append(d.lon[i]).append("\">")
+                      if (d.hasEle) sb.append("<ele>").append(d.alt[i]).append("</ele>")
+                      if (d.time[i] > 0L) sb.append("<time>").append(fmt.format(Date(d.time[i]))).append("</time>")
+                      sb.append("</trkpt>\n")
+                  }
+                  sb.append("</trkseg></trk>\n</gpx>\n")
+                  val dir = File(ctx.filesDir, "roadbooks")
+                  dir.mkdirs()
+                  val out = File(dir, title + "_roadbook.gpx")
+                  out.writeText(sb.toString())
+                  return out
+              }
+
+              fun shareGpx(act: Activity, gpx: File) {
+                  Thread {
+                      val f = try {
+                          exportGpx(act, gpx)
+                      } catch (e: Exception) {
+                          null
+                      }
+                      act.runOnUiThread {
+                          if (f == null) {
+                              Toast.makeText(act, "Impossibile creare il file GPX", Toast.LENGTH_LONG).show()
+                          } else {
+                              val i = Intent(Intent.ACTION_SEND)
+                              i.type = "application/gpx+xml"
+                              i.putExtra(Intent.EXTRA_STREAM, uri(act, f))
+                              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              act.startActivity(Intent.createChooser(i, "Condividi GPX roadbook"))
+                          }
+                      }
+                  }.start()
+              }
+
               private fun uri(ctx: Context, f: File) = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
 
               fun make(act: Activity, gpx: File) {
@@ -2446,6 +2598,229 @@ jobs:
                       }
                   }.start()
               }
+          }
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/RoadbookActivity.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.util.Locale
+
+          class TulipView(ctx: Context, private val e: RbEntry, private val ink: Int) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              override fun onMeasure(w: Int, h: Int) {
+                  val s = (56 * resources.displayMetrics.density).toInt()
+                  setMeasuredDimension(s, s)
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val s = width / 46f
+                  c.scale(s, s)
+                  Roadbook.tulip(c, 23f, 23f, e, p, ink)
+              }
+          }
+
+          class RoadbookActivity : Activity(), LocationListener {
+
+              private lateinit var d: TrackData
+              private lateinit var es: List<RbEntry>
+              private lateinit var path: String
+              private val rows = ArrayList<LinearLayout>()
+              private lateinit var tvNext: TextView
+              private lateinit var tvSub: TextView
+              private lateinit var scroll: ScrollView
+              private var cur = 0
+              private var lastK = -1
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun dist(m: Double): String =
+                  if (m >= 1000.0) String.format(Locale.ITALY, "%.1f km", m / 1000.0) else m.toInt().toString() + " m"
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Theme.style(this)
+                  val pth = intent.getStringExtra("path")
+                  val dd = if (pth == null) null else GpxReader.read(File(pth))
+                  if (pth == null || dd == null) {
+                      Toast.makeText(this, "Impossibile leggere la traccia", Toast.LENGTH_LONG).show()
+                      finish()
+                      return
+                  }
+                  path = pth
+                  d = dd
+                  es = Roadbook.entries(d)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Theme.bg(this))
+
+                  val card = LinearLayout(this)
+                  card.orientation = LinearLayout.VERTICAL
+                  card.setBackgroundColor(Theme.card(this))
+                  card.setPadding(dp(14), dp(26), dp(14), dp(12))
+                  tvNext = TextView(this)
+                  tvNext.textSize = 22f
+                  tvNext.typeface = Typeface.DEFAULT_BOLD
+                  tvNext.setTextColor(Theme.fg(this))
+                  tvNext.text = File(path).name.removeSuffix(".gpx")
+                  tvSub = TextView(this)
+                  tvSub.textSize = 14f
+                  tvSub.setTextColor(Theme.sub(this))
+                  tvSub.text = es.size.toString() + " indicazioni - " + Roadbook.km(d.total) + " km. In attesa del GPS per seguire il percorso."
+                  card.addView(tvNext)
+                  card.addView(tvSub)
+                  root.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                  val list = LinearLayout(this)
+                  list.orientation = LinearLayout.VERTICAL
+                  val ink = if (Theme.dark(this)) Color.rgb(235, 238, 235) else Color.rgb(25, 37, 27)
+                  var prev = 0
+                  for ((i, e) in es.withIndex()) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = Gravity.CENTER_VERTICAL
+                      row.setPadding(dp(10), dp(8), dp(10), dp(8))
+                      row.addView(TulipView(this, e, ink))
+                      val col = LinearLayout(this)
+                      col.orientation = LinearLayout.VERTICAL
+                      col.setPadding(dp(12), 0, 0, 0)
+                      val t1 = TextView(this)
+                      t1.text = (i + 1).toString() + ".  " + (if (e.kind == 2) "NOTA: " + e.text else e.text)
+                      t1.textSize = 18f
+                      t1.typeface = Typeface.DEFAULT_BOLD
+                      t1.setTextColor(Theme.fg(this))
+                      val t2 = TextView(this)
+                      val sb = StringBuilder()
+                      sb.append("km ").append(Roadbook.km(d.dist[e.idx]))
+                      if (i > 0) sb.append("  (+").append(Roadbook.km(d.dist[e.idx] - d.dist[prev])).append(")")
+                      if (e.kind != 3) sb.append("   ").append(Roadbook.cardinal(e.heading)).append(" ").append(e.heading.toInt()).append("\u00B0")
+                      if (d.hasEle) sb.append("   ").append(d.alt[e.idx].toInt()).append(" m")
+                      t2.text = sb.toString()
+                      t2.textSize = 14f
+                      t2.setTextColor(Theme.sub(this))
+                      col.addView(t1)
+                      col.addView(t2)
+                      row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      list.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                      rows.add(row)
+                      prev = e.idx
+                  }
+                  scroll = ScrollView(this)
+                  scroll.addView(list)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.setPadding(dp(6), dp(4), dp(6), dp(6))
+                  fun btn(txt: String, act: () -> Unit) {
+                      val b = Button(this)
+                      b.text = txt
+                      Theme.button(b)
+                      b.setOnClickListener { act() }
+                      val lp = LinearLayout.LayoutParams(0, dp(52), 1f)
+                      lp.setMargins(dp(4), 0, dp(4), 0)
+                      bar.addView(b, lp)
+                  }
+                  btn("PDF") { Roadbook.make(this, File(path)) }
+                  btn("GPX") { Roadbook.shareGpx(this, File(path)) }
+                  btn("INDIETRO") { finish() }
+                  root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED && ::es.isInitialized) {
+                      try {
+                          getSystemService(LocationManager::class.java)
+                              .requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this)
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              override fun onPause() {
+                  try {
+                      getSystemService(LocationManager::class.java).removeUpdates(this)
+                  } catch (e: Exception) {
+                  }
+                  super.onPause()
+              }
+
+              override fun onLocationChanged(l: Location) {
+                  if (!::es.isInitialized) return
+                  val kx = Math.cos(Math.toRadians(d.lat[0])) * 111320.0
+                  val a = maxOf(0, cur - 20)
+                  val b = minOf(d.n - 1, cur + 600)
+                  var best = -1
+                  var bd = Double.MAX_VALUE
+                  for (i in a..b) {
+                      val dx = (d.lon[i] - l.longitude) * kx
+                      val dy = (d.lat[i] - l.latitude) * 110540.0
+                      val dd = dx * dx + dy * dy
+                      if (dd < bd) {
+                          bd = dd
+                          best = i
+                      }
+                  }
+                  val onRoute = best >= 0 && bd < 80.0 * 80.0
+                  if (onRoute) cur = best
+                  var k = 0
+                  while (k < es.size && es[k].idx <= cur) k++
+                  val sub = StringBuilder()
+                  sub.append("km ").append(Roadbook.km(d.dist[cur])).append(" di ").append(Roadbook.km(d.total))
+                  if (!onRoute) sub.append("  -  FUORI TRACCIA")
+                  tvSub.text = sub.toString()
+                  if (k >= es.size) {
+                      tvNext.text = "Arrivo raggiunto"
+                  } else {
+                      val e = es[k]
+                      tvNext.text = "Tra " + dist(d.dist[e.idx] - d.dist[cur]) + ": " + (if (e.kind == 2) "NOTA: " + e.text else e.text)
+                  }
+                  if (k != lastK) {
+                      lastK = k
+                      for ((i, r) in rows.withIndex()) {
+                          r.alpha = if (i < k) 0.35f else 1f
+                          r.setBackgroundColor(if (i == k) Theme.card(this) else Color.TRANSPARENT)
+                      }
+                      if (k < rows.size) {
+                          val row = rows[k]
+                          scroll.post { scroll.smoothScrollTo(0, maxOf(0, row.top - dp(8))) }
+                      }
+                  }
+              }
+
+              override fun onProviderEnabled(provider: String) {}
+
+              override fun onProviderDisabled(provider: String) {}
+
+              @Deprecated("Deprecated in Java")
+              override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
           }
           SENTIERO_EOF
           mkdir -p app/src/main/java/it/sentiero/tracker
@@ -2891,11 +3266,17 @@ jobs:
 
               private var lm: LocationManager? = null
               private var wl: PowerManager.WakeLock? = null
-              private var count = 0
+              private var lastSave = 0L
 
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null && !TrackStore.recording) {
+                      if (!TrackStore.restore(this)) {
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                  }
                   val nm = getSystemService(NotificationManager::class.java)
                   nm.createNotificationChannel(
                       NotificationChannel("rec", "Registrazione percorso", NotificationManager.IMPORTANCE_LOW)
@@ -2921,6 +3302,7 @@ jobs:
                       w.acquire(12 * 60 * 60 * 1000L)
                       wl = w
                   }
+                  Geo.start(this)
                   val m = getSystemService(LocationManager::class.java)
                   lm = m
                   try {
@@ -2928,14 +3310,15 @@ jobs:
                   } catch (e: SecurityException) {
                       stopSelf()
                   }
-                  return START_NOT_STICKY
+                  return START_STICKY
               }
 
               override fun onLocationChanged(l: Location) {
                   if (l.hasAccuracy() && l.accuracy > 40f) return
                   TrackStore.add(l)
-                  count++
-                  if (count % 20 == 0) {
+                  val now = System.currentTimeMillis()
+                  if (now - lastSave > 10000L) {
+                      lastSave = now
                       try {
                           TrackStore.save(filesDir)
                       } catch (e: Exception) {
@@ -2967,6 +3350,7 @@ jobs:
           cat > app/src/main/java/it/sentiero/tracker/TrackStore.kt <<'SENTIERO_EOF'
           package it.sentiero.tracker
 
+          import android.content.Context
           import android.location.Location
           import java.io.File
           import java.text.SimpleDateFormat
@@ -3008,7 +3392,7 @@ jobs:
               }
 
               fun add(l: Location) {
-                  val ele = if (l.hasAltitude()) l.altitude else null
+                  val ele = Geo.altitude(l)
                   val p = Pt(l.latitude, l.longitude, ele, System.currentTimeMillis())
                   if (points.isNotEmpty()) {
                       val a = points[points.size - 1]
@@ -3033,6 +3417,32 @@ jobs:
                   lastSpeed = if (l.hasSpeed()) l.speed.toDouble() else 0.0
                   points.add(p)
                   listener?.invoke()
+              }
+
+              fun restore(ctx: Context): Boolean {
+                  val p = ctx.getSharedPreferences("xplor3", Context.MODE_PRIVATE)
+                  if (!p.getBoolean("rec_active", false)) return false
+                  val st = p.getLong("rec_start", 0L)
+                  if (st == 0L) return false
+                  val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.ITALY).format(Date(st))
+                  val f = File(File(ctx.filesDir, "tracks"), "$stamp.gpx")
+                  val d = if (f.exists()) GpxReader.read(f) else null
+                  points.clear()
+                  wpts.clear()
+                  distance = 0.0
+                  ascent = 0.0
+                  lastEle = null
+                  lastSpeed = 0.0
+                  startTime = st
+                  endTime = 0L
+                  recording = true
+                  if (d != null) {
+                      for (i in 0 until d.n) points.add(Pt(d.lat[i], d.lon[i], if (d.hasEle) d.alt[i] else null, d.time[i]))
+                      distance = d.total
+                      ascent = d.ascent
+                      wpts.addAll(d.wpts)
+                  }
+                  return true
               }
 
               fun addWpt(text: String): Boolean {
