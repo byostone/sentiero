@@ -34,8 +34,8 @@ jobs:
                   applicationId = "it.sentiero.tracker"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 18
-                  versionName = "2.7"
+                  versionCode = 20
+                  versionName = "2.9"
               }
 
               signingConfigs {
@@ -111,6 +111,11 @@ jobs:
 
                   <activity
                       android:name=".RoadbookActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensor" />
+
+                  <activity
+                      android:name=".EditActivity"
                       android:exported="false"
                       android:screenOrientation="sensor" />
 
@@ -288,12 +293,20 @@ jobs:
                       speedChart = ChartView(this, xs, d.speed, Theme.blue(this), true) { i -> setCursor(i) }
                   }
 
+                  val edBtn = Button(this)
+                  edBtn.text = "MODIFICA TRACCIA"
+                  Theme.button(edBtn)
+                  edBtn.setOnClickListener { startActivity(Intent(this, EditActivity::class.java).putExtra("path", path)) }
+                  val elp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+                  elp.topMargin = dp(20)
+                  root.addView(edBtn, elp)
+
                   val rbBtn = Button(this)
                   rbBtn.text = "ROADBOOK"
                   Theme.button(rbBtn)
                   rbBtn.setOnClickListener { startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", path)) }
                   val rlp2 = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
-                  rlp2.topMargin = dp(20)
+                  rlp2.topMargin = dp(8)
                   root.addView(rbBtn, rlp2)
 
                   val showMap = Button(this)
@@ -487,9 +500,11 @@ jobs:
               }
           }
 
-          class RouteView(ctx: Context, private val d: TrackData) : View(ctx) {
+          class RouteView(ctx: Context, var d: TrackData) : View(ctx) {
 
               var cursor = -1
+              var selA = -1
+              var selB = -1
               private val line = Paint(Paint.ANTI_ALIAS_FLAG)
               private val dotP = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -517,18 +532,27 @@ jobs:
                   val sc = minOf((w - 2 * pad) / wd, (h - 2 * pad) / hd).toFloat()
                   val ox = (w - (wd * sc).toFloat()) / 2f
                   val oy = (h - (hd * sc).toFloat()) / 2f
-                  val path = Path()
-                  for (i in 0 until d.n) {
-                      val px = ox + ((d.lon[i] - minLon) * k * sc).toFloat()
-                      val py = h - (oy + ((d.lat[i] - minLat) * sc).toFloat())
-                      if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                  fun buildPath(from: Int, to: Int): Path {
+                      val path = Path()
+                      for (i in from..to) {
+                          val px = ox + ((d.lon[i] - minLon) * k * sc).toFloat()
+                          val py = h - (oy + ((d.lat[i] - minLat) * sc).toFloat())
+                          if (i == from || d.seg[i] != d.seg[i - 1]) path.moveTo(px, py) else path.lineTo(px, py)
+                      }
+                      return path
                   }
                   line.style = Paint.Style.STROKE
                   line.strokeWidth = dp(4f)
-                  line.color = Color.rgb(240, 146, 74)
                   line.strokeJoin = Paint.Join.ROUND
                   line.strokeCap = Paint.Cap.ROUND
-                  c.drawPath(path, line)
+                  val sel = selA >= 0 && selB > selA && selB < d.n
+                  line.color = if (sel) Color.rgb(140, 150, 143) else Color.rgb(240, 146, 74)
+                  c.drawPath(buildPath(0, d.n - 1), line)
+                  if (sel) {
+                      line.color = Color.rgb(240, 146, 74)
+                      line.strokeWidth = dp(5f)
+                      c.drawPath(buildPath(selA, selB), line)
+                  }
 
                   fun pt(i: Int, col: Int, r: Float) {
                       val px = ox + ((d.lon[i] - minLon) * k * sc).toFloat()
@@ -539,8 +563,13 @@ jobs:
                       dotP.color = col
                       c.drawCircle(px, py, r, dotP)
                   }
-                  pt(0, Color.rgb(45, 122, 76), dp(6f))
-                  pt(d.n - 1, Theme.fg(context), dp(6f))
+                  if (sel) {
+                      pt(selA, Color.rgb(45, 122, 76), dp(7f))
+                      pt(selB, Color.rgb(215, 25, 25), dp(7f))
+                  } else {
+                      pt(0, Color.rgb(45, 122, 76), dp(6f))
+                      pt(d.n - 1, Theme.fg(context), dp(6f))
+                  }
                   if (cursor in 0 until d.n) pt(cursor, Theme.blue(context), dp(7f))
 
                   val north = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -763,6 +792,311 @@ jobs:
                   c.drawLine(14f, 34f, 86f, 34f, stroke(Color.rgb(60, 60, 60), 7f))
                   c.drawCircle(14f, 34f, 4.5f, dark)
                   c.drawCircle(86f, 34f, 4.5f, dark)
+              }
+          }
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/EditActivity.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.util.Locale
+
+          class EditActivity : Activity() {
+
+              private lateinit var path: String
+              private lateinit var d: TrackData
+              private val undo = ArrayList<TrackData>()
+              private var changed = false
+              private lateinit var route: RouteView
+              private lateinit var sbA: SeekBar
+              private lateinit var sbB: SeekBar
+              private lateinit var tvSel: TextView
+              private lateinit var tvInfo: TextView
+              private var busy = false
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun km(m: Double): String = String.format(Locale.ITALY, "%.2f", m / 1000.0)
+
+              private fun hms(sec: Long): String =
+                  String.format(Locale.ITALY, "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Theme.style(this)
+                  val pth = intent.getStringExtra("path")
+                  val dd = if (pth == null) null else GpxReader.read(File(pth))
+                  if (pth == null || dd == null) {
+                      Toast.makeText(this, "Impossibile leggere la traccia", Toast.LENGTH_LONG).show()
+                      finish()
+                      return
+                  }
+                  path = pth
+                  d = dd
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Theme.bg(this))
+                  root.setPadding(dp(14), dp(24), dp(14), dp(16))
+
+                  val title = TextView(this)
+                  title.text = "Modifica: " + File(path).name.removeSuffix(".gpx")
+                  title.textSize = 20f
+                  title.typeface = Typeface.DEFAULT_BOLD
+                  title.setTextColor(Theme.fg(this))
+                  root.addView(title)
+
+                  val hint = TextView(this)
+                  hint.text = "Muovi i due cursori per scegliere un tratto (in arancione). Poi tieni solo quel tratto, oppure eliminalo. Le modifiche si salvano solo con SALVA."
+                  hint.textSize = 13f
+                  hint.setTextColor(Theme.sub(this))
+                  hint.setPadding(0, dp(4), 0, dp(8))
+                  root.addView(hint)
+
+                  tvInfo = TextView(this)
+                  tvInfo.textSize = 14f
+                  tvInfo.setTextColor(Theme.fg(this))
+                  root.addView(tvInfo)
+
+                  route = RouteView(this, d)
+                  root.addView(route, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(260)))
+
+                  fun label(s: String) {
+                      val t = TextView(this)
+                      t.text = s
+                      t.textSize = 12f
+                      t.setTextColor(Theme.sub(this))
+                      t.setPadding(dp(2), dp(10), 0, 0)
+                      root.addView(t)
+                  }
+                  label("INIZIO DEL TRATTO (verde)")
+                  sbA = SeekBar(this)
+                  root.addView(sbA, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  label("FINE DEL TRATTO (rosso)")
+                  sbB = SeekBar(this)
+                  root.addView(sbB, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                  tvSel = TextView(this)
+                  tvSel.textSize = 14f
+                  tvSel.typeface = Typeface.MONOSPACE
+                  tvSel.setTextColor(Theme.fg(this))
+                  tvSel.setBackgroundColor(Theme.card(this))
+                  tvSel.setPadding(dp(10), dp(10), dp(10), dp(10))
+                  val slp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  slp.topMargin = dp(10)
+                  root.addView(tvSel, slp)
+
+                  sbA.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                          if (busy) return
+                          if (p > sbB.progress) {
+                              busy = true
+                              sbB.progress = p
+                              busy = false
+                          }
+                          updateSel()
+                      }
+
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  sbB.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                          if (busy) return
+                          if (p < sbA.progress) {
+                              busy = true
+                              sbA.progress = p
+                              busy = false
+                          }
+                          updateSel()
+                      }
+
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+
+                  fun row(): LinearLayout {
+                      val r = LinearLayout(this)
+                      r.orientation = LinearLayout.HORIZONTAL
+                      root.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                      return r
+                  }
+
+                  fun btn(r: LinearLayout, txt: String, act: () -> Unit) {
+                      val b = Button(this)
+                      b.text = txt
+                      b.textSize = 13f
+                      Theme.button(b)
+                      b.setOnClickListener { act() }
+                      val lp = LinearLayout.LayoutParams(0, dp(52), 1f)
+                      lp.setMargins(dp(3), dp(4), dp(3), dp(0))
+                      r.addView(b, lp)
+                  }
+
+                  val r1 = row()
+                  btn(r1, "TIENI SOLO IL TRATTO") { apply(true) }
+                  btn(r1, "ELIMINA IL TRATTO") { apply(false) }
+                  val r2 = row()
+                  btn(r2, "ANNULLA MODIFICA") { doUndo() }
+                  val r3 = row()
+                  btn(r3, "SALVA COME COPIA") { save(false) }
+                  btn(r3, "SOVRASCRIVI") {
+                      if (!changed) {
+                          Toast.makeText(this, "Nessuna modifica da salvare", Toast.LENGTH_SHORT).show()
+                      } else {
+                          Theme.dialog(this)
+                              .setTitle("Sovrascrivere la traccia?")
+                              .setMessage("La traccia originale viene sostituita da quella modificata.")
+                              .setPositiveButton("Sovrascrivi") { _, _ -> save(true) }
+                              .setNegativeButton("Annulla", null)
+                              .show()
+                      }
+                  }
+                  val r4 = row()
+                  btn(r4, "INDIETRO") { finish() }
+
+                  val scroll = ScrollView(this)
+                  scroll.setBackgroundColor(Theme.bg(this))
+                  scroll.addView(root)
+                  setContentView(scroll)
+                  resetSliders()
+              }
+
+              private fun resetSliders() {
+                  busy = true
+                  sbA.max = d.n - 1
+                  sbB.max = d.n - 1
+                  sbA.progress = 0
+                  sbB.progress = d.n - 1
+                  busy = false
+                  route.d = d
+                  tvInfo.text = "Punti: " + d.n + "   Distanza: " + km(d.total) + " km" + (if (d.duration > 0L) "   Durata: " + hms(d.duration) else "")
+                  updateSel()
+              }
+
+              private fun updateSel() {
+                  val a = sbA.progress
+                  val b = sbB.progress
+                  route.selA = a
+                  route.selB = b
+                  route.invalidate()
+                  val sb = StringBuilder()
+                  sb.append("Da km ").append(km(d.dist[a])).append(" a km ").append(km(d.dist[b]))
+                  sb.append("\nTratto: ").append(km(d.dist[b] - d.dist[a])).append(" km, ").append(b - a + 1).append(" punti")
+                  if (d.hasEle) sb.append("\nQuota: ").append(d.alt[a].toInt()).append(" m -> ").append(d.alt[b].toInt()).append(" m")
+                  if (b <= a) sb.append("\nSposta i cursori per scegliere un tratto.")
+                  tvSel.text = sb.toString()
+              }
+
+              private fun apply(keep: Boolean) {
+                  val a = sbA.progress
+                  val b = sbB.progress
+                  if (b <= a) {
+                      Toast.makeText(this, "Scegli prima un tratto con i due cursori", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val idx = ArrayList<Int>()
+                  for (i in 0 until d.n) {
+                      val inside = i in a..b
+                      if (inside == keep) idx.add(i)
+                  }
+                  if (idx.size < 2) {
+                      Toast.makeText(this, "Rimarrebbero troppo pochi punti", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val m = idx.size
+                  val lat = DoubleArray(m)
+                  val lon = DoubleArray(m)
+                  val ele = DoubleArray(m)
+                  val time = LongArray(m)
+                  val seg = IntArray(m)
+                  val kept = BooleanArray(d.n)
+                  for (k in 0 until m) {
+                      val i = idx[k]
+                      kept[i] = true
+                      lat[k] = d.lat[i]
+                      lon[k] = d.lon[i]
+                      ele[k] = d.ele[i]
+                      time[k] = d.time[i]
+                      seg[k] = if (k == 0) 0 else seg[k - 1] + (if (d.seg[i] != d.seg[idx[k - 1]] || i != idx[k - 1] + 1) 1 else 0)
+                  }
+                  val keepW = ArrayList<Wpt>()
+                  for (w in d.wpts) {
+                      var bi = 0
+                      var bd = Double.MAX_VALUE
+                      for (i in 0 until d.n) {
+                          val dx = (w.lon - d.lon[i]) * Math.cos(Math.toRadians(w.lat))
+                          val dy = w.lat - d.lat[i]
+                          val dd = dx * dx + dy * dy
+                          if (dd < bd) {
+                              bd = dd
+                              bi = i
+                          }
+                      }
+                      if (kept[bi]) keepW.add(w)
+                  }
+                  val nd = TrackData(lat, lon, ele, time, seg)
+                  nd.wpts = keepW
+                  undo.add(d)
+                  if (undo.size > 15) undo.removeAt(0)
+                  d = nd
+                  changed = true
+                  resetSliders()
+                  Toast.makeText(this, if (keep) "Tenuto solo il tratto scelto" else "Tratto eliminato", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun doUndo() {
+                  if (undo.isEmpty()) {
+                      Toast.makeText(this, "Niente da annullare", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  d = undo.removeAt(undo.size - 1)
+                  changed = undo.isNotEmpty()
+                  resetSliders()
+              }
+
+              private fun save(overwrite: Boolean) {
+                  if (!changed) {
+                      Toast.makeText(this, "Nessuna modifica da salvare", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val f = File(path)
+                  val dir = f.parentFile ?: return
+                  val base = f.name.removeSuffix(".gpx")
+                  var target = f
+                  if (!overwrite) {
+                      target = File(dir, base + "_mod.gpx")
+                      var n = 2
+                      while (target.exists()) {
+                          target = File(dir, base + "_mod" + n + ".gpx")
+                          n++
+                      }
+                  }
+                  try {
+                      target.writeText(GpxWriter.write(d, target.name.removeSuffix(".gpx")))
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Salvataggio non riuscito", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  changed = false
+                  undo.clear()
+                  Toast.makeText(this, "Salvata: " + target.name.removeSuffix(".gpx"), Toast.LENGTH_LONG).show()
+                  if (!overwrite) path = target.absolutePath
               }
           }
           SENTIERO_EOF
@@ -1165,6 +1499,9 @@ jobs:
               private lateinit var btnRec: Button
               private lateinit var btnNav: Button
               private lateinit var btnNote: Button
+              private lateinit var btnPause: Button
+              private val oldSegs = ArrayList<Polyline>()
+              private var oldSegCount = 0
               private lateinit var btnDl: Button
               private var downloading = false
               private var appliedDark = false
@@ -1303,7 +1640,7 @@ jobs:
                   tvUp = cell(r2, "SALITA m")
                   val r3 = row(panel)
                   btnRec = button(r3, "REGISTRA")
-                  btnNav = button(r3, "NAVIGA")
+                  btnPause = button(r3, "PAUSA")
                   btnNote = button(r3, "NOTA")
                   val r4 = row(panel)
                   val btnList = button(r4, "TRACCE")
@@ -1312,6 +1649,10 @@ jobs:
                   val r5 = row(panel)
                   val btnSet = button(r5, "IMPOSTAZIONI")
                   btnGroup = button(r5, "GRUPPO")
+                  btnNav = button(r5, "NAVIGA")
+                  btnSet.textSize = 12f
+                  btnGroup.textSize = 12f
+                  btnNav.textSize = 12f
                   if (land) {
                       val sc = android.widget.ScrollView(this)
                       sc.setBackgroundColor(Theme.bg(this))
@@ -1324,6 +1665,17 @@ jobs:
 
                   btnNav.isEnabled = false
                   btnNote.isEnabled = false
+                  btnPause.isEnabled = false
+                  btnPause.setOnClickListener {
+                      if (TrackStore.paused) {
+                          TrackStore.resume()
+                          Toast.makeText(this, "Registrazione ripresa", Toast.LENGTH_SHORT).show()
+                      } else {
+                          TrackStore.pause()
+                          Toast.makeText(this, "Registrazione in pausa", Toast.LENGTH_SHORT).show()
+                      }
+                      refresh()
+                  }
                   btnNote.setOnClickListener { addNote() }
                   btnRec.setOnClickListener {
                       if (TrackStore.recording) stopRec() else startRec()
@@ -1576,6 +1928,8 @@ jobs:
                   val s = TrackStore
                   btnRec.text = if (s.recording) "STOP" else "REGISTRA"
                   btnNote.isEnabled = s.recording
+                  btnPause.isEnabled = s.recording
+                  btnPause.text = if (s.paused) "RIPRENDI" else "PAUSA"
                   val sec = s.elapsedSeconds()
                   tvTime.text = String.format(Locale.ITALY, "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
                   tvDist.text = fmt(s.distance / 1000.0, 2)
@@ -1601,9 +1955,25 @@ jobs:
                   }
                   tvUp.text = fmt(s.ascent, 0)
                   if (s.points.size != drawnCount) {
+                      val lastSeg = if (s.points.isEmpty()) 0 else s.points[s.points.size - 1].seg
                       val gp = ArrayList<GeoPoint>(s.points.size)
-                      for (p in s.points) gp.add(GeoPoint(p.lat, p.lon))
+                      for (p in s.points) if (p.seg == lastSeg) gp.add(GeoPoint(p.lat, p.lon))
                       line.setPoints(gp)
+                      if (lastSeg != oldSegCount || drawnCount == -1) {
+                          for (o in oldSegs) map.overlays.remove(o)
+                          oldSegs.clear()
+                          for (sg in 0 until lastSeg) {
+                              val pl = Polyline()
+                              pl.outlinePaint.color = line.outlinePaint.color
+                              pl.outlinePaint.strokeWidth = 10f
+                              val l2 = ArrayList<GeoPoint>()
+                              for (p in s.points) if (p.seg == sg) l2.add(GeoPoint(p.lat, p.lon))
+                              pl.setPoints(l2)
+                              map.overlays.add(1, pl)
+                              oldSegs.add(pl)
+                          }
+                          oldSegCount = lastSeg
+                      }
                       drawnCount = s.points.size
                       map.invalidate()
                   }
@@ -1672,7 +2042,7 @@ jobs:
               }
 
               private fun trackActions(f: File) {
-                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook", "Rinomina", "Condividi GPX", "Elimina")
+                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook", "Modifica traccia", "Rinomina", "Condividi GPX", "Elimina")
                   Theme.dialog(this)
                       .setTitle(f.name.removeSuffix(".gpx"))
                       .setItems(items) { _, which ->
@@ -1680,8 +2050,9 @@ jobs:
                               0 -> showTrack(f)
                               1 -> openChart(f)
                               2 -> startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", f.absolutePath))
-                              3 -> renameTrack(f)
-                              4 -> share(f)
+                              3 -> startActivity(Intent(this, EditActivity::class.java).putExtra("path", f.absolutePath))
+                              4 -> renameTrack(f)
+                              5 -> share(f)
                               else -> confirmDelete(f)
                           }
                       }
@@ -2115,7 +2486,7 @@ jobs:
           import java.util.Date
           import java.util.Locale
 
-          class RbEntry(val kind: Int, val idx: Int, val turn: Double, val text: String, val heading: Double)
+          class RbEntry(val kind: Int, val idx: Int, val turn: Double, val text: String, val heading: Double, val wi: Int = -1)
 
           class RbResult(val file: File, val count: Int)
 
@@ -2196,6 +2567,7 @@ jobs:
                       val lin = d.dist[b] - d.dist[a]
                       val lout = d.dist[c] - d.dist[b]
                       if (lin < 20.0 || lout < 20.0) continue
+                      if (d.seg[a] != d.seg[b] || d.seg[b] != d.seg[c]) continue
                       val bin = bearing(x[a], y[a], x[b], y[b])
                       val bout = bearing(x[b], y[b], x[c], y[c])
                       val t = norm(bout - bin)
@@ -2210,7 +2582,7 @@ jobs:
                       list.add(RbEntry(1, b, t, label, bout))
                       lastTurn = d.dist[b]
                   }
-                  for (w in d.wpts) {
+                  for ((wi, w) in d.wpts.withIndex()) {
                       var bi = 0
                       var bd = Double.MAX_VALUE
                       for (i in 0 until n) {
@@ -2225,7 +2597,7 @@ jobs:
                       val a = maxOf(0, bi - 3)
                       val b = minOf(n - 1, bi + 3)
                       val hd = if (a == b) 0.0 else bearing(x[a], y[a], x[b], y[b])
-                      list.add(RbEntry(2, bi, 0.0, if (w.text.isEmpty()) "Punto" else w.text, hd))
+                      list.add(RbEntry(2, bi, 0.0, if (w.text.isEmpty()) "Punto" else w.text, hd, wi))
                   }
                   val e0 = maxOf(0, n - 6)
                   list.add(RbEntry(3, n - 1, 0.0, "ARRIVO", bearing(x[e0], y[e0], x[n - 1], y[n - 1])))
@@ -2655,6 +3027,46 @@ jobs:
               private var cur = 0
               private var lastK = -1
 
+              private lateinit var list: LinearLayout
+
+              private fun populate() {
+                  list.removeAllViews()
+                  rows.clear()
+                  val ink = if (Theme.dark(this)) Color.rgb(235, 238, 235) else Color.rgb(25, 37, 27)
+                  var prev = 0
+                  for ((i, e) in es.withIndex()) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = Gravity.CENTER_VERTICAL
+                      row.setPadding(dp(10), dp(8), dp(10), dp(8))
+                      row.addView(TulipView(this, e, ink))
+                      val col = LinearLayout(this)
+                      col.orientation = LinearLayout.VERTICAL
+                      col.setPadding(dp(12), 0, 0, 0)
+                      val t1 = TextView(this)
+                      t1.text = (i + 1).toString() + ".  " + (if (e.kind == 2) "NOTA: " + e.text else e.text)
+                      t1.textSize = 18f
+                      t1.typeface = Typeface.DEFAULT_BOLD
+                      t1.setTextColor(Theme.fg(this))
+                      val t2 = TextView(this)
+                      val sb = StringBuilder()
+                      sb.append("km ").append(Roadbook.km(d.dist[e.idx]))
+                      if (i > 0) sb.append("  (+").append(Roadbook.km(d.dist[e.idx] - d.dist[prev])).append(")")
+                      if (e.kind != 3) sb.append("   ").append(Roadbook.cardinal(e.heading)).append(" ").append(e.heading.toInt()).append("\u00B0")
+                      if (d.hasEle) sb.append("   ").append(d.alt[e.idx].toInt()).append(" m")
+                      t2.text = sb.toString()
+                      t2.textSize = 14f
+                      t2.setTextColor(Theme.sub(this))
+                      col.addView(t1)
+                      col.addView(t2)
+                      row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                      row.setOnClickListener { onRow(e) }
+                      list.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                      rows.add(row)
+                      prev = e.idx
+                  }
+              }
+
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
               private fun dist(m: Double): String =
@@ -2696,40 +3108,9 @@ jobs:
                   card.addView(tvSub)
                   root.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-                  val list = LinearLayout(this)
+                  list = LinearLayout(this)
                   list.orientation = LinearLayout.VERTICAL
-                  val ink = if (Theme.dark(this)) Color.rgb(235, 238, 235) else Color.rgb(25, 37, 27)
-                  var prev = 0
-                  for ((i, e) in es.withIndex()) {
-                      val row = LinearLayout(this)
-                      row.orientation = LinearLayout.HORIZONTAL
-                      row.gravity = Gravity.CENTER_VERTICAL
-                      row.setPadding(dp(10), dp(8), dp(10), dp(8))
-                      row.addView(TulipView(this, e, ink))
-                      val col = LinearLayout(this)
-                      col.orientation = LinearLayout.VERTICAL
-                      col.setPadding(dp(12), 0, 0, 0)
-                      val t1 = TextView(this)
-                      t1.text = (i + 1).toString() + ".  " + (if (e.kind == 2) "NOTA: " + e.text else e.text)
-                      t1.textSize = 18f
-                      t1.typeface = Typeface.DEFAULT_BOLD
-                      t1.setTextColor(Theme.fg(this))
-                      val t2 = TextView(this)
-                      val sb = StringBuilder()
-                      sb.append("km ").append(Roadbook.km(d.dist[e.idx]))
-                      if (i > 0) sb.append("  (+").append(Roadbook.km(d.dist[e.idx] - d.dist[prev])).append(")")
-                      if (e.kind != 3) sb.append("   ").append(Roadbook.cardinal(e.heading)).append(" ").append(e.heading.toInt()).append("\u00B0")
-                      if (d.hasEle) sb.append("   ").append(d.alt[e.idx].toInt()).append(" m")
-                      t2.text = sb.toString()
-                      t2.textSize = 14f
-                      t2.setTextColor(Theme.sub(this))
-                      col.addView(t1)
-                      col.addView(t2)
-                      row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                      list.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                      rows.add(row)
-                      prev = e.idx
-                  }
+                  populate()
                   scroll = ScrollView(this)
                   scroll.addView(list)
                   root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -2740,6 +3121,7 @@ jobs:
                   fun btn(txt: String, act: () -> Unit) {
                       val b = Button(this)
                       b.text = txt
+                      b.textSize = 13f
                       Theme.button(b)
                       b.setOnClickListener { act() }
                       val lp = LinearLayout.LayoutParams(0, dp(52), 1f)
@@ -2748,9 +3130,115 @@ jobs:
                   }
                   btn("PDF") { Roadbook.make(this, File(path)) }
                   btn("GPX") { Roadbook.shareGpx(this, File(path)) }
+                  btn("+ NOTA") { addNoteAtKm() }
                   btn("INDIETRO") { finish() }
                   root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                   setContentView(root)
+              }
+
+              private fun saveNotes() {
+                  try {
+                      val f = File(path)
+                      f.writeText(GpxWriter.write(d, f.name.removeSuffix(".gpx")))
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Salvataggio non riuscito", Toast.LENGTH_LONG).show()
+                  }
+                  es = Roadbook.entries(d)
+                  lastK = -1
+                  populate()
+                  tvSub.text = es.size.toString() + " indicazioni - " + Roadbook.km(d.total) + " km. Note salvate."
+              }
+
+              private fun askText(title: String, start: String, ok: (String) -> Unit) {
+                  val et = android.widget.EditText(this)
+                  et.setText(start)
+                  et.setSingleLine(true)
+                  et.setSelection(et.text.length)
+                  Theme.dialog(this)
+                      .setTitle(title)
+                      .setView(et)
+                      .setPositiveButton("Salva") { _, _ ->
+                          val t = et.text.toString().trim()
+                          ok(if (t.isEmpty()) "Punto" else t)
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun addNoteAt(i: Int, text: String) {
+                  val l = ArrayList<Wpt>(d.wpts)
+                  l.add(Wpt(d.lat[i], d.lon[i], d.time[i], text))
+                  d.wpts = l
+                  saveNotes()
+              }
+
+              private fun onRow(e: RbEntry) {
+                  if (e.kind == 2 && e.wi >= 0 && e.wi < d.wpts.size) {
+                      val w = d.wpts[e.wi]
+                      Theme.dialog(this)
+                          .setTitle("Nota: " + w.text)
+                          .setItems(arrayOf("Modifica il testo", "Elimina la nota")) { _, which ->
+                              if (which == 0) {
+                                  askText("Modifica nota", w.text) { t ->
+                                      val l = ArrayList<Wpt>(d.wpts)
+                                      l[e.wi] = Wpt(w.lat, w.lon, w.time, t)
+                                      d.wpts = l
+                                      saveNotes()
+                                  }
+                              } else {
+                                  val l = ArrayList<Wpt>(d.wpts)
+                                  l.removeAt(e.wi)
+                                  d.wpts = l
+                                  saveNotes()
+                              }
+                          }
+                          .setNegativeButton("Annulla", null)
+                          .show()
+                  } else {
+                      Theme.dialog(this)
+                          .setTitle("Indicazione")
+                          .setItems(arrayOf("Aggiungi una nota qui")) { _, _ ->
+                              askText("Nuova nota", "") { t -> addNoteAt(e.idx, t) }
+                          }
+                          .setNegativeButton("Annulla", null)
+                          .show()
+                  }
+              }
+
+              private fun addNoteAtKm() {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(dp(20), dp(8), dp(20), 0)
+                  val t = android.widget.EditText(this)
+                  t.hint = "Testo della nota"
+                  t.setSingleLine(true)
+                  val k = android.widget.EditText(this)
+                  k.hint = "A che km (es. 4,5)"
+                  k.inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  k.setText(Roadbook.km(d.dist[cur]))
+                  box.addView(t)
+                  box.addView(k)
+                  Theme.dialog(this)
+                      .setTitle("Aggiungi nota")
+                      .setView(box)
+                      .setPositiveButton("Salva") { _, _ ->
+                          val km = k.text.toString().replace(',', '.').toDoubleOrNull()
+                          if (km == null) {
+                              Toast.makeText(this, "Km non valido", Toast.LENGTH_SHORT).show()
+                          } else {
+                              var idx = d.n - 1
+                              for (i in 0 until d.n) {
+                                  if (d.dist[i] >= km * 1000.0) {
+                                      idx = i
+                                      break
+                                  }
+                              }
+                              val txt = t.text.toString().trim()
+                              addNoteAt(idx, if (txt.isEmpty()) "Punto" else txt)
+                          }
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
               }
 
               override fun onResume() {
@@ -3053,7 +3541,13 @@ jobs:
 
           class Wpt(val lat: Double, val lon: Double, val time: Long, val text: String)
 
-          class TrackData(val lat: DoubleArray, val lon: DoubleArray, ele: DoubleArray, val time: LongArray) {
+          class TrackData(
+              val lat: DoubleArray,
+              val lon: DoubleArray,
+              val ele: DoubleArray,
+              val time: LongArray,
+              val seg: IntArray = IntArray(lat.size)
+          ) {
               val n: Int = lat.size
               val dist = DoubleArray(n)
               val alt = DoubleArray(n)
@@ -3074,8 +3568,12 @@ jobs:
               init {
                   val r = FloatArray(1)
                   for (i in 1 until n) {
-                      Location.distanceBetween(lat[i - 1], lon[i - 1], lat[i], lon[i], r)
-                      dist[i] = dist[i - 1] + r[0].toDouble()
+                      if (seg[i] == seg[i - 1]) {
+                          Location.distanceBetween(lat[i - 1], lon[i - 1], lat[i], lon[i], r)
+                          dist[i] = dist[i - 1] + r[0].toDouble()
+                      } else {
+                          dist[i] = dist[i - 1]
+                      }
                   }
                   var any = false
                   for (v in ele) {
@@ -3123,14 +3621,21 @@ jobs:
                       }
                   }
                   for (i in 0 until n) {
-                      val a = maxOf(0, i - 3)
-                      val b = minOf(n - 1, i + 3)
+                      var a = maxOf(0, i - 3)
+                      var b = minOf(n - 1, i + 3)
+                      while (a < i && seg[a] != seg[i]) a++
+                      while (b > i && seg[b] != seg[i]) b--
                       val dt = (time[b] - time[a]) / 1000.0
                       speed[i] = if (dt > 0.5) (dist[b] - dist[a]) / dt * 3.6 else 0.0
                       if (speed[i] > maxSpeed) maxSpeed = speed[i]
                   }
-                  duration = (time[n - 1] - time[0]) / 1000
+                  var durMs = 0L
                   for (i in 1 until n) {
+                      if (seg[i] == seg[i - 1]) durMs += time[i] - time[i - 1]
+                  }
+                  duration = durMs / 1000
+                  for (i in 1 until n) {
+                      if (seg[i] != seg[i - 1]) continue
                       val dt = (time[i] - time[i - 1]) / 1000.0
                       if (dt > 0.0 && dt < 60.0) {
                           val v = (dist[i] - dist[i - 1]) / dt * 3.6
@@ -3155,6 +3660,8 @@ jobs:
                   val el = ArrayList<Double>()
                   val tm = ArrayList<Long>()
                   val wl = ArrayList<Wpt>()
+                  val sg = ArrayList<Int>()
+                  var segN = -1
                   val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
                   fmt.timeZone = TimeZone.getTimeZone("UTC")
                   val parser = Xml.newPullParser()
@@ -3176,6 +3683,7 @@ jobs:
                       while (ev != XmlPullParser.END_DOCUMENT) {
                           if (ev == XmlPullParser.START_TAG) {
                               tag = parser.name
+                              if (tag == "trkseg") segN++
                               if (tag == "wpt") {
                                   inW = true
                                   wLat = parser.getAttributeValue(null, "lat")?.toDoubleOrNull() ?: 0.0
@@ -3225,6 +3733,7 @@ jobs:
                                   lo.add(curLon)
                                   el.add(curEle)
                                   tm.add(curTime)
+                                  sg.add(if (segN < 0) 0 else segN)
                                   inPt = false
                               }
                               tag = ""
@@ -3237,9 +3746,39 @@ jobs:
                       stream.close()
                   }
                   if (la.size < 2) return null
-                  val td = TrackData(la.toDoubleArray(), lo.toDoubleArray(), el.toDoubleArray(), tm.toLongArray())
+                  val td = TrackData(la.toDoubleArray(), lo.toDoubleArray(), el.toDoubleArray(), tm.toLongArray(), sg.toIntArray())
                   td.wpts = wl
                   return td
+              }
+          }
+
+          object GpxWriter {
+              private fun esc(s: String): String = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+              fun write(d: TrackData, name: String): String {
+                  val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                  fmt.timeZone = TimeZone.getTimeZone("UTC")
+                  val sb = StringBuilder()
+                  sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+                  sb.append("<gpx version=\"1.1\" creator=\"Xplor3\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+                  for (w in d.wpts) {
+                      sb.append("<wpt lat=\"").append(w.lat).append("\" lon=\"").append(w.lon).append("\">")
+                      if (w.time > 0L) sb.append("<time>").append(fmt.format(java.util.Date(w.time))).append("</time>")
+                      sb.append("<name>").append(esc(w.text)).append("</name></wpt>\n")
+                  }
+                  sb.append("<trk><name>").append(esc(name)).append("</name>")
+                  for (i in 0 until d.n) {
+                      if (i == 0 || d.seg[i] != d.seg[i - 1]) {
+                          if (i > 0) sb.append("</trkseg>")
+                          sb.append("<trkseg>\n")
+                      }
+                      sb.append("<trkpt lat=\"").append(d.lat[i]).append("\" lon=\"").append(d.lon[i]).append("\">")
+                      if (!d.ele[i].isNaN()) sb.append("<ele>").append(d.ele[i]).append("</ele>")
+                      if (d.time[i] > 0L) sb.append("<time>").append(fmt.format(java.util.Date(d.time[i]))).append("</time>")
+                      sb.append("</trkpt>\n")
+                  }
+                  sb.append("</trkseg></trk>\n</gpx>\n")
+                  return sb.toString()
               }
           }
           SENTIERO_EOF
@@ -3314,6 +3853,7 @@ jobs:
               }
 
               override fun onLocationChanged(l: Location) {
+                  if (TrackStore.paused) return
                   if (l.hasAccuracy() && l.accuracy > 40f) return
                   TrackStore.add(l)
                   val now = System.currentTimeMillis()
@@ -3358,12 +3898,17 @@ jobs:
           import java.util.Locale
           import java.util.TimeZone
 
-          data class Pt(val lat: Double, val lon: Double, val ele: Double?, val time: Long)
+          data class Pt(val lat: Double, val lon: Double, val ele: Double?, val time: Long, val seg: Int = 0)
 
           object TrackStore {
               val points = ArrayList<Pt>()
               val wpts = ArrayList<Wpt>()
               var recording = false
+              @Volatile var paused = false
+              private var pauseStart = 0L
+              private var pausedTotal = 0L
+              private var curSeg = 0
+              private var gapNext = false
               var distance = 0.0
               var ascent = 0.0
               var lastSpeed = 0.0
@@ -3375,6 +3920,11 @@ jobs:
               fun reset() {
                   points.clear()
                   wpts.clear()
+                  paused = false
+                  pausedTotal = 0L
+                  pauseStart = 0L
+                  curSeg = 0
+                  gapNext = false
                   distance = 0.0
                   ascent = 0.0
                   lastSpeed = 0.0
@@ -3384,8 +3934,29 @@ jobs:
                   recording = true
               }
 
+              fun pause() {
+                  if (recording && !paused) {
+                      paused = true
+                      pauseStart = System.currentTimeMillis()
+                  }
+              }
+
+              fun resume() {
+                  if (recording && paused) {
+                      pausedTotal += System.currentTimeMillis() - pauseStart
+                      paused = false
+                      curSeg++
+                      gapNext = true
+                      lastEle = null
+                  }
+              }
+
               fun finish() {
                   if (recording) {
+                      if (paused) {
+                          pausedTotal += System.currentTimeMillis() - pauseStart
+                          paused = false
+                      }
                       recording = false
                       endTime = System.currentTimeMillis()
                   }
@@ -3393,8 +3964,8 @@ jobs:
 
               fun add(l: Location) {
                   val ele = Geo.altitude(l)
-                  val p = Pt(l.latitude, l.longitude, ele, System.currentTimeMillis())
-                  if (points.isNotEmpty()) {
+                  val p = Pt(l.latitude, l.longitude, ele, System.currentTimeMillis(), curSeg)
+                  if (points.isNotEmpty() && !gapNext) {
                       val a = points[points.size - 1]
                       val r = FloatArray(1)
                       Location.distanceBetween(a.lat, a.lon, p.lat, p.lon, r)
@@ -3414,6 +3985,7 @@ jobs:
                           }
                       }
                   }
+                  gapNext = false
                   lastSpeed = if (l.hasSpeed()) l.speed.toDouble() else 0.0
                   points.add(p)
                   listener?.invoke()
@@ -3436,8 +4008,14 @@ jobs:
                   startTime = st
                   endTime = 0L
                   recording = true
+                  paused = false
+                  pausedTotal = 0L
+                  curSeg = 0
+                  gapNext = false
                   if (d != null) {
-                      for (i in 0 until d.n) points.add(Pt(d.lat[i], d.lon[i], if (d.hasEle) d.alt[i] else null, d.time[i]))
+                      for (i in 0 until d.n) points.add(Pt(d.lat[i], d.lon[i], if (d.hasEle) d.alt[i] else null, d.time[i], d.seg[i]))
+                      curSeg = d.seg[d.n - 1] + 1
+                      gapNext = true
                       distance = d.total
                       ascent = d.ascent
                       wpts.addAll(d.wpts)
@@ -3456,8 +4034,8 @@ jobs:
 
               fun elapsedSeconds(): Long {
                   if (startTime == 0L) return 0L
-                  val end = if (recording) System.currentTimeMillis() else endTime
-                  return (end - startTime) / 1000
+                  val end = if (recording) (if (paused) pauseStart else System.currentTimeMillis()) else endTime
+                  return (end - startTime - pausedTotal) / 1000
               }
 
               private fun iso(t: Long): String {
@@ -3475,7 +4053,12 @@ jobs:
                       sb.append(iso(w.time)).append("</time><name>").append(esc(w.text)).append("</name></wpt>\n")
                   }
                   sb.append("<trk><name>").append(name).append("</name><trkseg>\n")
+                  var prevSeg = 0
                   for (p in points) {
+                      if (p.seg != prevSeg) {
+                          sb.append("</trkseg><trkseg>\n")
+                          prevSeg = p.seg
+                      }
                       sb.append("<trkpt lat=\"").append(p.lat).append("\" lon=\"").append(p.lon).append("\">")
                       if (p.ele != null) sb.append("<ele>").append(p.ele).append("</ele>")
                       sb.append("<time>").append(iso(p.time)).append("</time></trkpt>\n")
