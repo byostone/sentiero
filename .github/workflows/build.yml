@@ -34,8 +34,8 @@ jobs:
                   applicationId = "it.sentiero.tracker"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 21
-                  versionName = "3.0"
+                  versionCode = 26
+                  versionName = "3.5"
               }
 
               signingConfigs {
@@ -92,8 +92,18 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.media.action.IMAGE_CAPTURE" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
 
               <application
                   android:allowBackup="true"
@@ -114,6 +124,11 @@ jobs:
 
                   <activity
                       android:name=".RoadbookActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensor" />
+
+                  <activity
+                      android:name=".PlanActivity"
                       android:exported="false"
                       android:screenOrientation="sensor" />
 
@@ -312,6 +327,14 @@ jobs:
                   val rlp2 = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
                   rlp2.topMargin = dp(8)
                   root.addView(rbBtn, rlp2)
+
+                  val diBtn = Button(this)
+                  diBtn.text = "DIARIO DI VIAGGIO (PDF)"
+                  Theme.button(diBtn)
+                  diBtn.setOnClickListener { Diary.make(this, File(path)) }
+                  val dlp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+                  dlp.topMargin = dp(8)
+                  root.addView(diBtn, dlp)
 
                   val showMap = Button(this)
                   showMap.text = "MOSTRA SULLA MAPPA"
@@ -813,6 +836,381 @@ jobs:
 
           SENTIERO_EOF
           mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/Diary.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.graphics.pdf.PdfDocument
+          import android.widget.Toast
+          import androidx.core.content.FileProvider
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Diary {
+
+              private fun hms(s: Long): String =
+                  String.format(Locale.ITALY, "%d:%02d", s / 3600, (s % 3600) / 60)
+
+              private fun wrap(s: String, p: Paint, w: Float): List<String> {
+                  val out = ArrayList<String>()
+                  var line = ""
+                  for (word in s.split(" ")) {
+                      val t = if (line.isEmpty()) word else line + " " + word
+                      if (p.measureText(t) <= w || line.isEmpty()) {
+                          line = t
+                      } else {
+                          out.add(line)
+                          line = word
+                      }
+                  }
+                  if (line.isNotEmpty()) out.add(line)
+                  return out
+              }
+
+              fun story(d: TrackData): String {
+                  val sb = StringBuilder()
+                  if (d.time[0] > 0L) {
+                      val ds = SimpleDateFormat("EEEE d MMMM yyyy", Locale.ITALY).format(Date(d.time[0]))
+                      sb.append("Uscita di ").append(ds).append(". ")
+                  }
+                  sb.append("Hai percorso ").append(Roadbook.km(d.total)).append(" km")
+                  if (d.duration > 0L) {
+                      sb.append(" in ").append(hms(d.duration))
+                      if (d.moving > 60.0) {
+                          val avg = d.total / d.moving * 3.6
+                          sb.append(" ore, di cui ").append(hms(d.moving.toLong())).append(" in movimento (media ")
+                              .append(String.format(Locale.ITALY, "%.1f", avg)).append(" km/h, massima ")
+                              .append(String.format(Locale.ITALY, "%.0f", d.maxSpeed)).append(" km/h)")
+                      } else {
+                          sb.append(" ore")
+                      }
+                  }
+                  sb.append(".")
+                  if (d.hasEle) {
+                      sb.append(" Dislivello: ").append(d.ascent.toInt()).append(" m in salita e ")
+                          .append(d.descent.toInt()).append(" m in discesa, tra ")
+                          .append(d.minAlt.toInt()).append(" e ").append(d.maxAlt.toInt()).append(" m di quota.")
+                  }
+                  if (d.wpts.isNotEmpty()) {
+                      sb.append(" Hai annotato ").append(d.wpts.size).append(if (d.wpts.size == 1) " punto" else " punti").append(" lungo il percorso.")
+                  }
+                  return sb.toString()
+              }
+
+              fun build(ctx: Context, gpx: File): File? {
+                  val d = GpxReader.read(gpx) ?: return null
+                  val doc = PdfDocument()
+                  val pw = 595
+                  val ph = 842
+                  val m = 36f
+                  val cw = pw - 2 * m
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  var pageNo = 1
+                  var page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+                  var c = page.canvas
+                  var y = m
+                  val title = gpx.name.removeSuffix(".gpx")
+                  val green = Color.rgb(25, 37, 27)
+                  val orange = Color.rgb(240, 146, 74)
+
+                  fun footer(cv: Canvas, no: Int) {
+                      p.style = Paint.Style.FILL
+                      p.typeface = Typeface.DEFAULT
+                      p.color = Color.GRAY
+                      p.textSize = 9f
+                      p.textAlign = Paint.Align.LEFT
+                      cv.drawText("Xplor3 - diario di viaggio - pagina " + no, m, ph - 20f, p)
+                  }
+
+                  // intestazione
+                  p.style = Paint.Style.FILL
+                  p.color = green
+                  c.drawRect(RectF(0f, 0f, pw.toFloat(), 86f), p)
+                  p.color = Color.WHITE
+                  p.typeface = Typeface.DEFAULT_BOLD
+                  p.textSize = 11f
+                  c.drawText("DIARIO DI VIAGGIO", m, 34f, p)
+                  p.textSize = 24f
+                  c.drawText(title.take(32), m, 64f, p)
+                  y = 108f
+
+                  // racconto
+                  p.typeface = Typeface.DEFAULT
+                  p.textSize = 12f
+                  p.color = Color.rgb(40, 50, 42)
+                  for (ln in wrap(story(d), p, cw)) {
+                      c.drawText(ln, m, y, p)
+                      y += 17f
+                  }
+                  y += 8f
+
+                  // riquadri dati
+                  val boxes = ArrayList<Array<String>>()
+                  boxes.add(arrayOf("DISTANZA", Roadbook.km(d.total) + " km"))
+                  if (d.duration > 0L) boxes.add(arrayOf("DURATA", hms(d.duration)))
+                  if (d.moving > 60.0) boxes.add(arrayOf("VEL. MEDIA", String.format(Locale.ITALY, "%.1f km/h", d.total / d.moving * 3.6)))
+                  if (d.hasEle) {
+                      boxes.add(arrayOf("SALITA", d.ascent.toInt().toString() + " m"))
+                      boxes.add(arrayOf("DISCESA", d.descent.toInt().toString() + " m"))
+                      boxes.add(arrayOf("QUOTA MAX", d.maxAlt.toInt().toString() + " m"))
+                  }
+                  val bw = (cw - 10f * (boxes.size - 1)) / boxes.size
+                  for ((i, b) in boxes.withIndex()) {
+                      val x = m + i * (bw + 10f)
+                      p.style = Paint.Style.FILL
+                      p.color = Color.rgb(238, 243, 236)
+                      c.drawRoundRect(RectF(x, y, x + bw, y + 44f), 6f, 6f, p)
+                      p.color = Color.GRAY
+                      p.typeface = Typeface.DEFAULT
+                      p.textSize = 7.5f
+                      c.drawText(b[0], x + 6f, y + 15f, p)
+                      p.color = green
+                      p.typeface = Typeface.DEFAULT_BOLD
+                      p.textSize = if (bw < 70f) 11f else 13f
+                      c.drawText(b[1], x + 6f, y + 34f, p)
+                  }
+                  y += 58f
+
+                  // mappa
+                  val mh = 270f
+                  p.style = Paint.Style.FILL
+                  p.color = Color.rgb(232, 238, 230)
+                  c.drawRect(RectF(m, y, m + cw, y + mh), p)
+                  var minLat = d.lat[0]
+                  var maxLat = d.lat[0]
+                  var minLon = d.lon[0]
+                  var maxLon = d.lon[0]
+                  for (i in 0 until d.n) {
+                      if (d.lat[i] < minLat) minLat = d.lat[i]
+                      if (d.lat[i] > maxLat) maxLat = d.lat[i]
+                      if (d.lon[i] < minLon) minLon = d.lon[i]
+                      if (d.lon[i] > maxLon) maxLon = d.lon[i]
+                  }
+                  val k = Math.cos(Math.toRadians((minLat + maxLat) / 2.0))
+                  val wd = maxOf((maxLon - minLon) * k, 1e-6)
+                  val hd = maxOf(maxLat - minLat, 1e-6)
+                  val pad = 22f
+                  val sc = minOf((cw - 2 * pad) / wd, (mh - 2 * pad) / hd).toFloat()
+                  val ox = m + (cw - (wd * sc).toFloat()) / 2f
+                  val oy = y + (mh - (hd * sc).toFloat()) / 2f
+                  fun px(la: Double, lo: Double): Float = ox + ((lo - minLon) * k * sc).toFloat()
+                  fun py(la: Double, lo: Double): Float = oy + (hd * sc).toFloat() - ((la - minLat) * sc).toFloat()
+                  val path = Path()
+                  for (i in 0 until d.n) {
+                      val x = px(d.lat[i], d.lon[i])
+                      val yy = py(d.lat[i], d.lon[i])
+                      if (i == 0 || d.seg[i] != d.seg[i - 1]) path.moveTo(x, yy) else path.lineTo(x, yy)
+                  }
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = 3f
+                  p.strokeJoin = Paint.Join.ROUND
+                  p.color = orange
+                  c.drawPath(path, p)
+                  p.style = Paint.Style.FILL
+                  p.color = Color.rgb(45, 122, 76)
+                  c.drawCircle(px(d.lat[0], d.lon[0]), py(d.lat[0], d.lon[0]), 6f, p)
+                  p.color = green
+                  c.drawCircle(px(d.lat[d.n - 1], d.lon[d.n - 1]), py(d.lat[d.n - 1], d.lon[d.n - 1]), 6f, p)
+                  p.textAlign = Paint.Align.CENTER
+                  p.textSize = 8f
+                  p.typeface = Typeface.DEFAULT_BOLD
+                  for ((wi, w) in d.wpts.withIndex()) {
+                      val x = px(w.lat, w.lon)
+                      val yy = py(w.lat, w.lon)
+                      p.color = if (w.text.startsWith("PERICOLO")) Color.rgb(211, 47, 47) else Color.rgb(30, 80, 160)
+                      c.drawCircle(x, yy, 7f, p)
+                      p.color = Color.WHITE
+                      c.drawText((wi + 1).toString(), x, yy + 3f, p)
+                  }
+                  p.textAlign = Paint.Align.LEFT
+                  y += mh + 16f
+
+                  // profilo altimetrico
+                  if (d.hasEle) {
+                      val eh = 90f
+                      p.style = Paint.Style.FILL
+                      p.color = Color.rgb(238, 243, 236)
+                      c.drawRect(RectF(m, y, m + cw, y + eh), p)
+                      val lo = d.minAlt
+                      val hi = maxOf(d.maxAlt, lo + 10.0)
+                      val tot = maxOf(d.total, 1.0)
+                      val ap = Path()
+                      val fp = Path()
+                      val bx = m + 6f
+                      val bwid = cw - 12f
+                      val by = y + eh - 8f
+                      val bh = eh - 22f
+                      fp.moveTo(bx, by)
+                      for (i in 0 until d.n) {
+                          val x = bx + (d.dist[i] / tot * bwid).toFloat()
+                          val yy = by - ((d.alt[i] - lo) / (hi - lo) * bh).toFloat()
+                          if (i == 0) ap.moveTo(x, yy) else ap.lineTo(x, yy)
+                          fp.lineTo(x, yy)
+                      }
+                      fp.lineTo(bx + bwid, by)
+                      fp.close()
+                      p.color = Color.argb(70, 240, 146, 74)
+                      c.drawPath(fp, p)
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 1.8f
+                      p.color = orange
+                      c.drawPath(ap, p)
+                      p.style = Paint.Style.FILL
+                      p.color = Color.GRAY
+                      p.textSize = 8f
+                      p.typeface = Typeface.DEFAULT
+                      c.drawText("PROFILO ALTIMETRICO   " + lo.toInt() + " - " + hi.toInt() + " m", m + 8f, y + 11f, p)
+                      y += eh + 16f
+                  }
+
+                  // note
+                  if (d.wpts.isNotEmpty()) {
+                      fun noteHead(cv: Canvas, yy: Float): Float {
+                          p.style = Paint.Style.FILL
+                          p.color = green
+                          p.typeface = Typeface.DEFAULT_BOLD
+                          p.textSize = 13f
+                          cv.drawText("Le tue note", m, yy + 12f, p)
+                          return yy + 24f
+                      }
+                      if (y + 60f > ph - 40f) {
+                          footer(c, pageNo)
+                          doc.finishPage(page)
+                          pageNo++
+                          page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+                          c = page.canvas
+                          y = m
+                      }
+                      y = noteHead(c, y)
+                      for ((wi, w) in d.wpts.withIndex()) {
+                          var bi = 0
+                          var bd = Double.MAX_VALUE
+                          for (i in 0 until d.n) {
+                              val dx = (w.lon - d.lon[i]) * k
+                              val dy = w.lat - d.lat[i]
+                              val dd = dx * dx + dy * dy
+                              if (dd < bd) {
+                                  bd = dd
+                                  bi = i
+                              }
+                          }
+                          p.typeface = Typeface.DEFAULT
+                          p.textSize = 11f
+                          val pic = if (w.photo.isNotEmpty()) Media.thumb(Media.file(ctx, w.photo), 360) else null
+                          val lines = wrap(w.text, p, cw - 120f - (if (pic != null) 104f else 0f))
+                          val rh = maxOf(if (pic != null) 78f else 22f, lines.size * 14f + 8f)
+                          if (y + rh > ph - 40f) {
+                              footer(c, pageNo)
+                              doc.finishPage(page)
+                              pageNo++
+                              page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, pageNo).create())
+                              c = page.canvas
+                              y = noteHead(c, m)
+                          }
+                          p.style = Paint.Style.FILL
+                          p.color = if (w.text.startsWith("PERICOLO")) Color.rgb(211, 47, 47) else Color.rgb(30, 80, 160)
+                          c.drawCircle(m + 9f, y + 11f, 8f, p)
+                          p.color = Color.WHITE
+                          p.textAlign = Paint.Align.CENTER
+                          p.typeface = Typeface.DEFAULT_BOLD
+                          p.textSize = 9f
+                          c.drawText((wi + 1).toString(), m + 9f, y + 14f, p)
+                          p.textAlign = Paint.Align.LEFT
+                          p.color = Color.GRAY
+                          p.typeface = Typeface.DEFAULT
+                          p.textSize = 10f
+                          var info = "km " + Roadbook.km(d.dist[bi])
+                          if (w.time > 0L) info += "  " + SimpleDateFormat("HH:mm", Locale.ITALY).format(Date(w.time))
+                          if (w.audio.isNotEmpty()) info += "  (nota vocale)"
+                          c.drawText(info, m + 24f, y + 14f, p)
+                          p.color = green
+                          p.textSize = 11f
+                          var ty = y + 14f
+                          for (ln in lines) {
+                              c.drawText(ln, m + 120f, ty, p)
+                              ty += 14f
+                          }
+                          if (pic != null) {
+                              val sc2 = minOf(96f / pic.width, 70f / pic.height)
+                              val iw = pic.width * sc2
+                              val ih = pic.height * sc2
+                              c.drawBitmap(pic, null, RectF(m + cw - iw, y + 3f, m + cw, y + 3f + ih), p)
+                          }
+                          y += rh
+                      }
+                  }
+                  footer(c, pageNo)
+                  doc.finishPage(page)
+
+                  val dir = File(ctx.filesDir, "roadbooks")
+                  dir.mkdirs()
+                  val out = File(dir, title + "_diario.pdf")
+                  val fos = FileOutputStream(out)
+                  try {
+                      doc.writeTo(fos)
+                  } finally {
+                      fos.close()
+                      doc.close()
+                  }
+                  return out
+              }
+
+              private fun uri(ctx: Context, f: File) = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+
+              fun make(act: Activity, gpx: File) {
+                  Toast.makeText(act, "Creo il diario...", Toast.LENGTH_SHORT).show()
+                  Thread {
+                      val r = try {
+                          build(act, gpx)
+                      } catch (e: Exception) {
+                          null
+                      }
+                      act.runOnUiThread {
+                          if (r == null) {
+                              Toast.makeText(act, "Impossibile creare il diario", Toast.LENGTH_LONG).show()
+                          } else {
+                              Theme.dialog(act)
+                                  .setTitle("Diario pronto")
+                                  .setMessage(r.name)
+                                  .setPositiveButton("Apri") { _, _ ->
+                                      try {
+                                          val i = Intent(Intent.ACTION_VIEW)
+                                          i.setDataAndType(uri(act, r), "application/pdf")
+                                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                          act.startActivity(i)
+                                      } catch (e: ActivityNotFoundException) {
+                                          Toast.makeText(act, "Nessuna app per aprire i PDF: usa Condividi", Toast.LENGTH_LONG).show()
+                                      }
+                                  }
+                                  .setNeutralButton("Condividi") { _, _ ->
+                                      val i = Intent(Intent.ACTION_SEND)
+                                      i.type = "application/pdf"
+                                      i.putExtra(Intent.EXTRA_STREAM, uri(act, r))
+                                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                      act.startActivity(Intent.createChooser(i, "Condividi diario"))
+                                  }
+                                  .setNegativeButton("Chiudi", null)
+                                  .show()
+                          }
+                      }
+                  }.start()
+              }
+          }
+
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
           cat > app/src/main/java/it/sentiero/tracker/EditActivity.kt <<'SENTIERO_EOF'
           package it.sentiero.tracker
 
@@ -823,6 +1221,7 @@ jobs:
           import android.os.Bundle
           import android.view.ViewGroup
           import android.widget.Button
+          import android.widget.CheckBox
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.SeekBar
@@ -844,6 +1243,7 @@ jobs:
               private lateinit var tvInfo: TextView
               private var busy = false
               private lateinit var btnZoom: Button
+              private lateinit var cbJoin: CheckBox
 
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -994,6 +1394,11 @@ jobs:
                       override fun onStopTrackingTouch(s: SeekBar?) {}
                   })
 
+                  cbJoin = CheckBox(this)
+                  cbJoin.text = "Eliminando, unisci i due capi con una linea dritta"
+                  cbJoin.textSize = 14f
+                  cbJoin.setTextColor(Theme.fg(this))
+                  root.addView(cbJoin, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                   val r1 = row()
                   btn(r1, "TIENI IL TRATTO") { apply(true) }
                   btn(r1, "ELIMINA IL TRATTO") { apply(false) }
@@ -1111,7 +1516,7 @@ jobs:
                       lon[k] = d.lon[i]
                       ele[k] = d.ele[i]
                       time[k] = d.time[i]
-                      seg[k] = if (k == 0) 0 else seg[k - 1] + (if (d.seg[i] != d.seg[idx[k - 1]] || i != idx[k - 1] + 1) 1 else 0)
+                      seg[k] = if (k == 0) 0 else seg[k - 1] + (if (d.seg[i] != d.seg[idx[k - 1]] || (i != idx[k - 1] + 1 && !(cbJoin.isChecked && !keep))) 1 else 0)
                   }
                   val keepW = ArrayList<Wpt>()
                   for (w in d.wpts) {
@@ -1265,6 +1670,8 @@ jobs:
               private var uid = ""
               private val seen = HashMap<String, Long>()
               private var firstFetch = true
+              private val farFlag = HashMap<String, Long>()
+              private val lostFlag = HashMap<String, Boolean>()
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -1298,6 +1705,9 @@ jobs:
                       startForeground(2, n)
                   }
                   GroupStore.code = code
+                  GroupStore.farLimit = getSharedPreferences("xplor3", MODE_PRIVATE).getInt("grp_far", 1000)
+                  GroupStore.meet = null
+                  GroupStore.meetReq = 0
                   GroupStore.running = true
                   GroupStore.status = "Connessione..."
                   val m = getSystemService(LocationManager::class.java)
@@ -1315,6 +1725,7 @@ jobs:
                           try {
                               val l = loc
                               if (l != null) push(l)
+                              pushMeet()
                               fetch()
                               GroupStore.status = if (l == null) "In attesa del GPS" else "Connesso"
                           } catch (e: InterruptedException) {
@@ -1377,6 +1788,70 @@ jobs:
                   http("PUT", url + "/groups/" + code + "/" + uid + ".json", o.toString())
               }
 
+              private fun pushMeet() {
+                  val rq = GroupStore.meetReq
+                  if (rq == 0) return
+                  if (rq == 1) {
+                      val o = JSONObject()
+                      o.put("lat", GroupStore.meetLat)
+                      o.put("lon", GroupStore.meetLon)
+                      o.put("by", name)
+                      o.put("t", System.currentTimeMillis())
+                      http("PUT", url + "/groups/" + code + "/_meet.json", o.toString())
+                  } else {
+                      http("DELETE", url + "/groups/" + code + "/_meet.json", null)
+                  }
+                  GroupStore.meetReq = 0
+              }
+
+              private fun checkAlerts(list: List<Member>) {
+                  val me = loc ?: return
+                  val now = System.currentTimeMillis()
+                  for (m in list) {
+                      if (m.uid == uid) continue
+                      val stale = now - m.t > 150000L
+                      val was = lostFlag[m.uid] ?: false
+                      if (stale && !was) {
+                          lostFlag[m.uid] = true
+                          alert(m.uid, "Segnale perso", m.name + " non d\u00e0 pi\u00f9 segnali da pi\u00f9 di 2 minuti")
+                      } else if (!stale && was) {
+                          lostFlag[m.uid] = false
+                      }
+                      val lim = GroupStore.farLimit
+                      if (lim <= 0 || stale) continue
+                      val r = FloatArray(1)
+                      Location.distanceBetween(me.latitude, me.longitude, m.lat, m.lon, r)
+                      val last = farFlag[m.uid] ?: 0L
+                      if (r[0] > lim) {
+                          if (last == 0L || now - last > 300000L) {
+                              farFlag[m.uid] = now
+                              val km = if (r[0] >= 1000f) String.format(java.util.Locale.ITALY, "%.1f km", r[0] / 1000.0) else r[0].toInt().toString() + " m"
+                              alert(m.uid, "Distanza dal gruppo", m.name + " \u00e8 a " + km + " da te")
+                          }
+                      } else if (r[0] < lim * 0.8f) {
+                          farFlag[m.uid] = 0L
+                      }
+                  }
+              }
+
+              private fun alert(key: String, title: String, text: String) {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("grpalert", "Allarmi di gruppo", NotificationManager.IMPORTANCE_HIGH)
+                  )
+                  val pi = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, "grpalert")
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                      .setContentIntent(pi)
+                      .setAutoCancel(true)
+                      .build()
+                  nm.notify(300 + (key.hashCode() and 0xff), n)
+              }
+
               private fun fetch() {
                   val txt = http("GET", url + "/groups/" + code + ".json", null).trim()
                   val list = ArrayList<Member>()
@@ -1384,8 +1859,13 @@ jobs:
                       val root = JSONObject(txt)
                       val now = System.currentTimeMillis()
                       val keys = root.keys()
+                      val mo = root.optJSONObject("_meet")
+                      GroupStore.meet = if (mo == null) null else Meet(
+                          mo.optDouble("lat", 0.0), mo.optDouble("lon", 0.0), mo.optString("by", "?"), mo.optLong("t", 0L)
+                      )
                       while (keys.hasNext()) {
                           val k = keys.next()
+                          if (k.startsWith("_")) continue
                           val o = root.optJSONObject(k) ?: continue
                           val t = o.optLong("t", 0L)
                           if (now - t > 30L * 60L * 1000L) continue
@@ -1405,7 +1885,9 @@ jobs:
                           )
                       }
                   }
+                  if (txt.isEmpty() || txt == "null") GroupStore.meet = null
                   GroupStore.members = list
+                  checkAlerts(list)
                   val now2 = System.currentTimeMillis()
                   for (m in list) {
                       if (m.uid == uid) continue
@@ -1493,7 +1975,15 @@ jobs:
               val sos: Boolean = false
           )
 
+          class Meet(val lat: Double, val lon: Double, val by: String, val t: Long)
+
           object GroupStore {
+              @Volatile var meet: Meet? = null
+              @Volatile var meetReq = 0
+              @Volatile var meetLat = 0.0
+              @Volatile var meetLon = 0.0
+              @Volatile var farLimit = 1000
+
               @Volatile var members: List<Member> = emptyList()
               @Volatile var running = false
               @Volatile var status = ""
@@ -2110,21 +2600,33 @@ jobs:
                   val files = (dir.listFiles() ?: arrayOf<File>())
                       .filter { it.name.endsWith(".gpx") }
                       .sortedByDescending { it.lastModified() }
-                  if (files.isEmpty()) {
-                      Toast.makeText(this, "Nessuna traccia salvata", Toast.LENGTH_SHORT).show()
-                      return
-                  }
-                  val names = files.map { it.name.removeSuffix(".gpx") + "  (" + (it.length() / 1024 + 1) + " KB)" }.toTypedArray()
+                  val nl = ArrayList<String>()
+                  nl.add("+ Pianifica un percorso sulla mappa")
+                  nl.add("+ Importa un file GPX")
+                  for (x in files) nl.add(x.name.removeSuffix(".gpx") + "  (" + (x.length() / 1024 + 1) + " KB)")
                   Theme.dialog(this)
-                      .setTitle("Le mie tracce")
-                      .setItems(names) { _, i -> trackActions(files[i]) }
+                      .setTitle(if (files.isEmpty()) "Nessuna traccia salvata" else "Tracce e percorsi")
+                      .setItems(nl.toTypedArray()) { _, i ->
+                          if (i == 0) {
+                              val c = map.mapCenter
+                              val pi = Intent(this, PlanActivity::class.java)
+                              pi.putExtra("lat", c.latitude)
+                              pi.putExtra("lon", c.longitude)
+                              pi.putExtra("zoom", map.zoomLevelDouble)
+                              startActivity(pi)
+                          } else if (i == 1) {
+                              importGpx()
+                          } else {
+                              trackActions(files[i - 2])
+                          }
+                      }
                       .setNegativeButton("Chiudi", null)
                       .also { if (shownItems.isNotEmpty()) it.setNeutralButton("Nascondi traccia") { _, _ -> clearShown() } }
                       .show()
               }
 
               private fun trackActions(f: File) {
-                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook", "Modifica traccia", "Rinomina", "Condividi GPX", "Elimina")
+                  val items = arrayOf("Mostra sulla mappa", "Grafico e dati", "Roadbook", "Diario di viaggio (PDF)", "Modifica traccia", "Rinomina", "Condividi GPX", "Elimina")
                   Theme.dialog(this)
                       .setTitle(f.name.removeSuffix(".gpx"))
                       .setItems(items) { _, which ->
@@ -2132,9 +2634,10 @@ jobs:
                               0 -> showTrack(f)
                               1 -> openChart(f)
                               2 -> startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", f.absolutePath))
-                              3 -> startActivity(Intent(this, EditActivity::class.java).putExtra("path", f.absolutePath))
-                              4 -> renameTrack(f)
-                              5 -> share(f)
+                              3 -> Diary.make(this, f)
+                              4 -> startActivity(Intent(this, EditActivity::class.java).putExtra("path", f.absolutePath))
+                              5 -> renameTrack(f)
+                              6 -> share(f)
                               else -> confirmDelete(f)
                           }
                       }
@@ -2143,6 +2646,16 @@ jobs:
               }
 
               private fun addNote() {
+                  val names = arrayOf("Nota semplice", "Attenzione", "Pericolo", "Guado", "Cancello o passaggio chiuso", "Carburante", "Acqua")
+                  val pre = arrayOf("", "ATTENZIONE: ", "PERICOLO: ", "Guado: ", "Cancello: ", "Carburante: ", "Acqua: ")
+                  Theme.dialog(this)
+                      .setTitle("Tipo di nota")
+                      .setItems(names) { _, which -> addNoteText(pre[which]) }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun addNoteText(pre: String) {
                   val et = android.widget.EditText(this)
                   et.hint = "es. Guado, Bivio a sinistra, Cancello"
                   et.setSingleLine(true)
@@ -2150,16 +2663,132 @@ jobs:
                       .setTitle("Aggiungi nota al roadbook")
                       .setMessage("Il punto viene salvato nella posizione attuale.")
                       .setView(et)
-                      .setPositiveButton("Salva punto") { _, _ ->
-                          val t = et.text.toString().trim().ifEmpty { "Punto" }
-                          if (TrackStore.addWpt(t)) {
-                              Toast.makeText(this, "Punto salvato", Toast.LENGTH_SHORT).show()
+                      .setPositiveButton("Salva") { _, _ -> saveNote(noteText(pre, et.text.toString()), "", "") }
+                      .setNeutralButton("+ FOTO") { _, _ ->
+                          val t = noteText(pre, et.text.toString())
+                          val name = Media.newName("foto_", ".jpg")
+                          getSharedPreferences("xplor3", Context.MODE_PRIVATE).edit()
+                              .putString("pend_text", t).putString("pend_photo", name).apply()
+                          if (!Media.takePhoto(this, name)) saveNote(t, "", "")
+                      }
+                      .setNegativeButton("+ VOCE") { _, _ ->
+                          val t = noteText(pre, et.text.toString())
+                          if (!Media.hasMic(this)) {
+                              saveNote(t, "", "")
+                              requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), Media.REQ_MIC)
+                              Toast.makeText(this, "Nota salvata. Consenti il microfono per le prossime note vocali.", Toast.LENGTH_LONG).show()
                           } else {
-                              Toast.makeText(this, "Aspetta il segnale GPS", Toast.LENGTH_SHORT).show()
+                              val name = Media.newName("voce_", ".m4a")
+                              Media.record(this, name) { ok -> saveNote(t, "", if (ok) name else "") }
                           }
                       }
-                      .setNegativeButton("Annulla", null)
                       .show()
+              }
+
+              private val REQ_IMPORT = 52
+
+              private fun importGpx() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "*/*"
+                  try {
+                      startActivityForResult(i, REQ_IMPORT)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Nessun selettore di file disponibile", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun doImport(u: Uri) {
+                  Toast.makeText(this, "Importo...", Toast.LENGTH_SHORT).show()
+                  Thread {
+                      var dest: File? = null
+                      var msg = "File GPX non valido o senza percorso"
+                      try {
+                          var nm = "Importato"
+                          try {
+                              contentResolver.query(u, null, null, null, null)?.use { c ->
+                                  val ix = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                  if (ix >= 0 && c.moveToFirst()) nm = c.getString(ix) ?: nm
+                              }
+                          } catch (e: Exception) {
+                          }
+                          nm = nm.removeSuffix(".gpx").removeSuffix(".GPX").replace(Regex("[\\\\/:*?\"<>|]"), "").trim().ifEmpty { "Importato" }
+                          val tmp = File(cacheDir, "import.gpx")
+                          contentResolver.openInputStream(u)?.use { ins -> tmp.outputStream().use { ins.copyTo(it) } }
+                          val d = GpxReader.read(tmp)
+                          if (d != null && d.n >= 2) {
+                              val dir = File(filesDir, "tracks")
+                              dir.mkdirs()
+                              var f = File(dir, nm + ".gpx")
+                              var c = 2
+                              while (f.exists()) {
+                                  f = File(dir, nm + "_" + c + ".gpx")
+                                  c++
+                              }
+                              tmp.copyTo(f)
+                              dest = f
+                          }
+                          tmp.delete()
+                      } catch (e: Exception) {
+                          msg = "Importazione non riuscita"
+                      }
+                      runOnUiThread {
+                          val f = dest
+                          if (f == null) {
+                              Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                          } else {
+                              Theme.dialog(this)
+                                  .setTitle("Importato")
+                                  .setMessage(f.name.removeSuffix(".gpx") + "\nLo trovi in TRACCE.")
+                                  .setPositiveButton("Mostra sulla mappa") { _, _ -> showTrack(f) }
+                                  .setNeutralButton("Roadbook") { _, _ ->
+                                      startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", f.absolutePath))
+                                  }
+                                  .setNegativeButton("Chiudi", null)
+                                  .show()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun noteText(pre: String, raw0: String): String {
+                  val raw = raw0.trim()
+                  return if (raw.isEmpty()) (if (pre.isEmpty()) "Punto" else pre.removeSuffix(": ")) else pre + raw
+              }
+
+              private fun saveNote(t: String, photo: String, audio: String) {
+                  if (TrackStore.addWpt(t, photo, audio)) {
+                      Toast.makeText(this, "Punto salvato", Toast.LENGTH_SHORT).show()
+                  } else {
+                      Toast.makeText(this, "Aspetta il segnale GPS", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_IMPORT) {
+                      val u = data?.data
+                      if (resultCode == Activity.RESULT_OK && u != null) doImport(u)
+                      return
+                  }
+                  if (requestCode != Media.REQ_PHOTO) return
+                  val p = getSharedPreferences("xplor3", Context.MODE_PRIVATE)
+                  val t = p.getString("pend_text", "") ?: ""
+                  val name = p.getString("pend_photo", "") ?: ""
+                  p.edit().remove("pend_text").remove("pend_photo").apply()
+                  if (t.isEmpty() || name.isEmpty()) return
+                  val f = Media.file(this, name)
+                  if (resultCode == Activity.RESULT_OK && f.exists() && f.length() > 0L) {
+                      Thread {
+                          Media.shrink(f)
+                          runOnUiThread { saveNote(t, name, "") }
+                      }.start()
+                  } else {
+                      f.delete()
+                      saveNote(t, "", "")
+                      Toast.makeText(this, "Foto annullata: nota salvata senza foto", Toast.LENGTH_SHORT).show()
+                  }
               }
 
               private fun renameTrack(f: File) {
@@ -2266,6 +2895,16 @@ jobs:
                           map.overlays.add(mk)
                           groupMarkers.add(mk)
                       }
+                      val mt = GroupStore.meet
+                      if (mt != null) {
+                          val mk = Marker(map)
+                          mk.position = GeoPoint(mt.lat, mt.lon)
+                          mk.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                          mk.title = "Punto di ritrovo"
+                          mk.snippet = "Impostato da " + mt.by
+                          map.overlays.add(mk)
+                          groupMarkers.add(mk)
+                      }
                   }
                   map.invalidate()
               }
@@ -2290,6 +2929,17 @@ jobs:
                           if (m.msg.isNotEmpty() && System.currentTimeMillis() - m.msgT < 15L * 60L * 1000L) sb.append("   \"").append(m.msg).append("\"\n")
                       }
                       if (n == 0) sb.append("Nessun altro partecipante per ora.")
+                      val mt = GroupStore.meet
+                      if (mt != null) {
+                          sb.append("\n\u2691 Ritrovo (da ").append(mt.by).append(")")
+                          if (fix != null) {
+                              val r = FloatArray(1)
+                              Location.distanceBetween(fix.latitude, fix.longitude, mt.lat, mt.lon, r)
+                              sb.append(": ").append(if (r[0] >= 1000f) fmt(r[0] / 1000.0, 1) + " km" else r[0].toInt().toString() + " m")
+                          }
+                          sb.append("\n")
+                      }
+                      sb.append("\nAllarme distanza: ").append(if (GroupStore.farLimit <= 0) "spento" else (GroupStore.farLimit / 1000.0).toString().replace('.', ',') + " km").append("\n")
                       if (GroupStore.myMsg.isNotEmpty()) sb.append("\nIl tuo messaggio: ").append(GroupStore.myMsg)
                       Theme.dialog(this)
                           .setTitle("Gruppo")
@@ -2379,32 +3029,71 @@ jobs:
                       "Strada bloccata",
                       "Sono bloccato, serve aiuto"
                   )
-                  val items = ArrayList<String>()
-                  for (x in msgs) items.add(x)
-                  items.add("SOS - EMERGENZA")
-                  items.add("Cancella il mio messaggio / SOS")
-                  items.add("Esci dal gruppo")
+                  val labels = ArrayList<String>()
+                  val acts = ArrayList<() -> Unit>()
+                  for (x in msgs) {
+                      labels.add(x)
+                      acts.add { sendGroupMsg(x, false) }
+                  }
+                  labels.add("SOS - EMERGENZA")
+                  acts.add {
+                      Theme.dialog(this)
+                          .setTitle("Inviare SOS?")
+                          .setMessage("Tutto il gruppo riceve un avviso con la tua posizione.")
+                          .setPositiveButton("Invia SOS") { _, _ -> sendGroupMsg("SOS: serve aiuto", true) }
+                          .setNegativeButton("Annulla", null)
+                          .show()
+                  }
+                  labels.add("Cancella il mio messaggio / SOS")
+                  acts.add { sendGroupMsg("", false) }
+                  labels.add("Imposta il ritrovo qui")
+                  acts.add {
+                      val fix = me?.lastFix
+                      if (fix == null) {
+                          Toast.makeText(this, "Aspetto il GPS", Toast.LENGTH_SHORT).show()
+                      } else {
+                          GroupStore.meetLat = fix.latitude
+                          GroupStore.meetLon = fix.longitude
+                          GroupStore.meetReq = 1
+                          GroupStore.dirty = true
+                          Toast.makeText(this, "Ritrovo impostato per tutto il gruppo", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  val mt = GroupStore.meet
+                  if (mt != null) {
+                      labels.add("Vai al ritrovo (imposta destinazione)")
+                      acts.add { setDest(GeoPoint(mt.lat, mt.lon)) }
+                      labels.add("Cancella il ritrovo")
+                      acts.add {
+                          GroupStore.meetReq = 2
+                          GroupStore.dirty = true
+                      }
+                  }
+                  labels.add("Allarme distanza dal gruppo")
+                  acts.add { farMenu() }
+                  labels.add("Esci dal gruppo")
+                  acts.add {
+                      stopService(Intent(this, GroupService::class.java))
+                      GroupStore.myMsg = ""
+                      GroupStore.mySos = false
+                      Toast.makeText(this, "Hai lasciato il gruppo", Toast.LENGTH_SHORT).show()
+                  }
                   Theme.dialog(this)
                       .setTitle("Messaggio al gruppo")
-                      .setItems(items.toTypedArray()) { _, which ->
-                          when {
-                              which < msgs.size -> sendGroupMsg(msgs[which], false)
-                              which == msgs.size -> {
-                                  Theme.dialog(this)
-                                      .setTitle("Inviare SOS?")
-                                      .setMessage("Tutto il gruppo riceve un avviso con la tua posizione.")
-                                      .setPositiveButton("Invia SOS") { _, _ -> sendGroupMsg("SOS: serve aiuto", true) }
-                                      .setNegativeButton("Annulla", null)
-                                      .show()
-                              }
-                              which == msgs.size + 1 -> sendGroupMsg("", false)
-                              else -> {
-                                  stopService(Intent(this, GroupService::class.java))
-                                  GroupStore.myMsg = ""
-                                  GroupStore.mySos = false
-                                  Toast.makeText(this, "Hai lasciato il gruppo", Toast.LENGTH_SHORT).show()
-                              }
-                          }
+                      .setItems(labels.toTypedArray()) { _, which -> acts[which]() }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun farMenu() {
+                  val names = arrayOf("500 m", "1 km", "2 km", "5 km", "Spento")
+                  val vals = intArrayOf(500, 1000, 2000, 5000, 0)
+                  Theme.dialog(this)
+                      .setTitle("Avvisami se un compagno \u00e8 pi\u00f9 lontano di")
+                      .setItems(names) { _, which ->
+                          GroupStore.farLimit = vals[which]
+                          getSharedPreferences("xplor3", Context.MODE_PRIVATE).edit().putInt("grp_far", vals[which]).apply()
+                          Toast.makeText(this, "Allarme: " + names[which], Toast.LENGTH_SHORT).show()
                       }
                       .setNegativeButton("Annulla", null)
                       .show()
@@ -2503,6 +3192,7 @@ jobs:
                       .setTitle("Eliminare la traccia?")
                       .setMessage(f.name.removeSuffix(".gpx"))
                       .setPositiveButton("Elimina") { _, _ ->
+                          Media.deleteFor(this, GpxReader.read(f))
                           f.delete()
                           Toast.makeText(this, "Traccia eliminata", Toast.LENGTH_SHORT).show()
                       }
@@ -2542,6 +3232,783 @@ jobs:
                   (getSystemService(Context.SENSOR_SERVICE) as android.hardware.SensorManager).unregisterListener(sensorL)
                   map.onPause()
                   super.onPause()
+              }
+          }
+
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/Media.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ActivityNotFoundException
+          import android.content.ClipData
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.media.MediaPlayer
+          import android.media.MediaRecorder
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.widget.ImageView
+          import android.widget.Toast
+          import androidx.core.content.FileProvider
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Media {
+              const val REQ_PHOTO = 41
+              const val REQ_MIC = 77
+
+              fun dir(c: Context): File {
+                  val d = File(c.filesDir, "media")
+                  d.mkdirs()
+                  return d
+              }
+
+              fun file(c: Context, name: String): File = File(dir(c), name)
+
+              fun newName(prefix: String, ext: String): String =
+                  prefix + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ext
+
+              fun uri(c: Context, f: File): Uri = FileProvider.getUriForFile(c, c.packageName + ".files", f)
+
+              fun desc(photo: String, audio: String): String {
+                  val sb = StringBuilder()
+                  if (photo.isNotEmpty()) sb.append("xplor3-photo=").append(photo).append(";")
+                  if (audio.isNotEmpty()) sb.append("xplor3-audio=").append(audio).append(";")
+                  return sb.toString()
+              }
+
+              fun parse(desc: String, key: String): String {
+                  val k = "xplor3-" + key + "="
+                  val i = desc.indexOf(k)
+                  if (i < 0) return ""
+                  val s = i + k.length
+                  var e = desc.indexOf(';', s)
+                  if (e < 0) e = desc.length
+                  return desc.substring(s, e).trim()
+              }
+
+              fun takePhoto(act: Activity, name: String): Boolean {
+                  val f = file(act, name)
+                  val u = uri(act, f)
+                  val i = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                  i.putExtra(MediaStore.EXTRA_OUTPUT, u)
+                  i.clipData = ClipData.newRawUri("", u)
+                  i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  return try {
+                      act.startActivityForResult(i, REQ_PHOTO)
+                      true
+                  } catch (e: ActivityNotFoundException) {
+                      Toast.makeText(act, "Nessuna app fotocamera trovata", Toast.LENGTH_LONG).show()
+                      false
+                  }
+              }
+
+              // riduce la foto a max 1600 px per risparmiare spazio
+              fun shrink(f: File) {
+                  try {
+                      val o = BitmapFactory.Options()
+                      o.inJustDecodeBounds = true
+                      BitmapFactory.decodeFile(f.absolutePath, o)
+                      if (o.outWidth <= 0) return
+                      var s = 1
+                      while (maxOf(o.outWidth, o.outHeight) / (s * 2) >= 1600) s *= 2
+                      val o2 = BitmapFactory.Options()
+                      o2.inSampleSize = s
+                      val b = BitmapFactory.decodeFile(f.absolutePath, o2) ?: return
+                      val rot = try {
+                          when (android.media.ExifInterface(f.absolutePath).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                              6 -> 90f
+                              3 -> 180f
+                              8 -> 270f
+                              else -> 0f
+                          }
+                      } catch (e: Exception) {
+                          0f
+                      }
+                      var out = b
+                      if (rot != 0f) {
+                          val mx = android.graphics.Matrix()
+                          mx.postRotate(rot)
+                          out = Bitmap.createBitmap(b, 0, 0, b.width, b.height, mx, true)
+                      }
+                      val fos = FileOutputStream(f)
+                      try {
+                          out.compress(Bitmap.CompressFormat.JPEG, 85, fos)
+                      } finally {
+                          fos.close()
+                      }
+                  } catch (e: Exception) {
+                  } catch (e: OutOfMemoryError) {
+                  }
+              }
+
+              fun thumb(f: File, maxPx: Int): Bitmap? {
+                  return try {
+                      val o = BitmapFactory.Options()
+                      o.inJustDecodeBounds = true
+                      BitmapFactory.decodeFile(f.absolutePath, o)
+                      if (o.outWidth <= 0) return null
+                      var s = 1
+                      while (maxOf(o.outWidth, o.outHeight) / (s * 2) >= maxPx) s *= 2
+                      val o2 = BitmapFactory.Options()
+                      o2.inSampleSize = s
+                      BitmapFactory.decodeFile(f.absolutePath, o2)
+                  } catch (e: Exception) {
+                      null
+                  } catch (e: OutOfMemoryError) {
+                      null
+                  }
+              }
+
+              fun deleteFor(c: Context, d: TrackData?) {
+                  if (d == null) return
+                  for (w in d.wpts) {
+                      if (w.photo.isNotEmpty()) file(c, w.photo).delete()
+                      if (w.audio.isNotEmpty()) file(c, w.audio).delete()
+                  }
+              }
+
+              fun hasMic(c: Context): Boolean =
+                  c.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+              fun showPhoto(act: Activity, name: String) {
+                  val f = file(act, name)
+                  val b = if (f.exists()) thumb(f, 1400) else null
+                  if (b == null) {
+                      Toast.makeText(act, "Foto non trovata", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val iv = ImageView(act)
+                  iv.setImageBitmap(b)
+                  iv.adjustViewBounds = true
+                  iv.setPadding(8, 8, 8, 8)
+                  Theme.dialog(act)
+                      .setView(iv)
+                      .setPositiveButton("Chiudi", null)
+                      .show()
+              }
+
+              fun play(act: Activity, name: String) {
+                  val f = file(act, name)
+                  if (!f.exists()) {
+                      Toast.makeText(act, "Nota vocale non trovata", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val mp = MediaPlayer()
+                  try {
+                      mp.setDataSource(f.absolutePath)
+                      mp.prepare()
+                      mp.start()
+                  } catch (e: Exception) {
+                      try {
+                          mp.release()
+                      } catch (e2: Exception) {
+                      }
+                      Toast.makeText(act, "Impossibile riprodurre la nota vocale", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val dlg = Theme.dialog(act)
+                      .setTitle("Nota vocale")
+                      .setMessage("Riproduzione in corso...")
+                      .setPositiveButton("Stop", null)
+                      .create()
+                  mp.setOnCompletionListener {
+                      try {
+                          dlg.dismiss()
+                      } catch (e: Exception) {
+                      }
+                  }
+                  dlg.setOnDismissListener {
+                      try {
+                          mp.stop()
+                      } catch (e: Exception) {
+                      }
+                      mp.release()
+                  }
+                  dlg.show()
+              }
+
+              // registra una nota vocale (max 90 s); onDone(true) se il file e' stato salvato
+              fun record(act: Activity, name: String, onDone: (Boolean) -> Unit) {
+                  val f = file(act, name)
+                  val rec = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(act) else @Suppress("DEPRECATION") MediaRecorder()
+                  try {
+                      rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+                      rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                      rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                      rec.setAudioEncodingBitRate(64000)
+                      rec.setAudioSamplingRate(44100)
+                      rec.setOutputFile(f.absolutePath)
+                      rec.prepare()
+                      rec.start()
+                  } catch (e: Exception) {
+                      try {
+                          rec.release()
+                      } catch (e2: Exception) {
+                      }
+                      f.delete()
+                      Toast.makeText(act, "Microfono non disponibile", Toast.LENGTH_LONG).show()
+                      onDone(false)
+                      return
+                  }
+                  val h = Handler(Looper.getMainLooper())
+                  var sec = 0
+                  var finished = false
+                  val b: AlertDialog.Builder = Theme.dialog(act)
+                  b.setTitle("Nota vocale")
+                  b.setMessage("Registro... 0 s")
+                  b.setCancelable(false)
+                  b.setPositiveButton("STOP E SALVA", null)
+                  b.setNegativeButton("Annulla", null)
+                  val dlg = b.create()
+                  fun stop(save: Boolean) {
+                      if (finished) return
+                      finished = true
+                      var ok = save
+                      try {
+                          rec.stop()
+                      } catch (e: Exception) {
+                          ok = false
+                      }
+                      try {
+                          rec.release()
+                      } catch (e: Exception) {
+                      }
+                      if (!ok) f.delete()
+                      try {
+                          dlg.dismiss()
+                      } catch (e: Exception) {
+                      }
+                      onDone(ok && f.exists() && f.length() > 0L)
+                  }
+                  val tick = object : Runnable {
+                      override fun run() {
+                          if (finished) return
+                          sec++
+                          dlg.setMessage("Registro... " + sec + " s")
+                          if (sec >= 90) {
+                              stop(true)
+                          } else {
+                              h.postDelayed(this, 1000L)
+                          }
+                      }
+                  }
+                  dlg.show()
+                  dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { stop(true) }
+                  dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { stop(false) }
+                  h.postDelayed(tick, 1000L)
+              }
+          }
+
+          SENTIERO_EOF
+          mkdir -p app/src/main/java/it/sentiero/tracker
+          cat > app/src/main/java/it/sentiero/tracker/PlanActivity.kt <<'SENTIERO_EOF'
+          package it.sentiero.tracker
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.drawable.BitmapDrawable
+          import android.location.LocationManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.osmdroid.config.Configuration
+          import org.osmdroid.events.MapEventsReceiver
+          import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+          import org.osmdroid.util.GeoPoint
+          import org.osmdroid.views.MapView
+          import org.osmdroid.views.overlay.MapEventsOverlay
+          import org.osmdroid.views.overlay.Marker
+          import org.osmdroid.views.overlay.Polyline
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class PlanActivity : Activity() {
+
+              private lateinit var map: MapView
+              private lateinit var tv: TextView
+              private lateinit var line: Polyline
+              private val pts = ArrayList<GeoPoint>()
+              private val markers = ArrayList<Marker>()
+              private var mode = 0
+              private var routed: ArrayList<DoubleArray>? = null
+              private var rver = 0
+              private var rmsg = ""
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var btnMode: Button
+              private val modeNames = arrayOf("No, linea retta", "Auto", "Sterrato (gravel)", "Sentieri a piedi", "Bici trekking")
+              private val modeShort = arrayOf("NO", "AUTO", "STERRATO", "A PIEDI", "BICI")
+              private val modeProf = arrayOf("", "car-fast", "gravel", "hiking-mountain", "trekking")
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val cfg = Configuration.getInstance()
+                  cfg.load(this, getSharedPreferences("osm", Context.MODE_PRIVATE))
+                  cfg.userAgentValue = packageName
+                  val base = File(getExternalFilesDir(null) ?: filesDir, "osm")
+                  cfg.osmdroidBasePath = base
+                  cfg.osmdroidTileCache = File(base, "tiles")
+                  Theme.style(this)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Theme.bg(this))
+
+                  tv = TextView(this)
+                  tv.textSize = 14f
+                  tv.setTextColor(Theme.fg(this))
+                  tv.setPadding(dp(12), dp(24), dp(12), dp(8))
+                  root.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                  map = MapView(this)
+                  val topo = getSharedPreferences("xplor3", Context.MODE_PRIVATE).getBoolean("topo", false)
+                  map.setTileSource(if (topo) TileSourceFactory.OpenTopo else TileSourceFactory.MAPNIK)
+                  map.setMultiTouchControls(true)
+                  map.setUseDataConnection(!Theme.offline(this))
+                  if (Theme.dark(this)) {
+                      val k = 0.85f
+                      val cm = android.graphics.ColorMatrix(floatArrayOf(
+                          0.574f * k, -1.430f * k, -0.144f * k, 0f, 255f * k,
+                          -0.426f * k, -0.430f * k, -0.144f * k, 0f, 255f * k,
+                          -0.426f * k, -1.430f * k, 0.856f * k, 0f, 255f * k,
+                          0f, 0f, 0f, 1f, 0f
+                      ))
+                      map.overlayManager.tilesOverlay.setColorFilter(android.graphics.ColorMatrixColorFilter(cm))
+                  }
+                  map.controller.setZoom(intent.getDoubleExtra("zoom", 15.0))
+                  map.controller.setCenter(GeoPoint(intent.getDoubleExtra("lat", 43.8650), intent.getDoubleExtra("lon", 11.2750)))
+                  root.addView(map, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  line = Polyline()
+                  line.outlinePaint.color = Color.rgb(30, 100, 200)
+                  line.outlinePaint.strokeWidth = 10f
+                  map.overlays.add(MapEventsOverlay(object : MapEventsReceiver {
+                      override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
+                          if (p != null) {
+                              pts.add(GeoPoint(p.latitude, p.longitude))
+                              rebuild()
+                          }
+                          return true
+                      }
+
+                      override fun longPressHelper(p: GeoPoint?): Boolean = false
+                  }))
+                  map.overlays.add(line)
+
+                  fun row(): LinearLayout {
+                      val r = LinearLayout(this)
+                      r.orientation = LinearLayout.HORIZONTAL
+                      root.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                      return r
+                  }
+
+                  fun btn(r: LinearLayout, txt: String, act: () -> Unit) {
+                      val b = Button(this)
+                      b.text = txt
+                      b.textSize = 13f
+                      b.minHeight = dp(52)
+                      b.minimumHeight = dp(52)
+                      Theme.button(b)
+                      b.setOnClickListener { act() }
+                      val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+                      r.addView(b, lp)
+                  }
+
+                  mode = getSharedPreferences("xplor3", Context.MODE_PRIVATE).getInt("plan_mode", 0).coerceIn(0, modeNames.size - 1)
+                  val r0 = row()
+                  btnMode = Button(this)
+                  btnMode.textSize = 13f
+                  btnMode.minHeight = dp(48)
+                  btnMode.minimumHeight = dp(48)
+                  Theme.button(btnMode)
+                  btnMode.setOnClickListener { modeMenu() }
+                  val mlp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  mlp.setMargins(dp(3), dp(3), dp(3), dp(3))
+                  r0.addView(btnMode, mlp)
+                  val r1 = row()
+                  btn(r1, "TOGLI ULTIMO") {
+                      if (pts.isNotEmpty()) {
+                          pts.removeAt(pts.size - 1)
+                          rebuild()
+                      }
+                  }
+                  btn(r1, "SVUOTA") {
+                      if (pts.isNotEmpty()) {
+                          Theme.dialog(this)
+                              .setTitle("Cancellare tutti i punti?")
+                              .setPositiveButton("Cancella") { _, _ ->
+                                  pts.clear()
+                                  rebuild()
+                              }
+                              .setNegativeButton("Annulla", null)
+                              .show()
+                      }
+                  }
+                  btn(r1, "DOVE SONO") { goToMe() }
+                  val r2 = row()
+                  btn(r2, "SALVA") { save() }
+                  btn(r2, "CHIUDI") { finish() }
+
+                  setContentView(root)
+
+                  val saved = savedInstanceState?.getDoubleArray("pts")
+                  if (saved != null) {
+                      var i = 0
+                      while (i + 1 < saved.size) {
+                          pts.add(GeoPoint(saved[i], saved[i + 1]))
+                          i += 2
+                      }
+                  }
+                  rebuild()
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  val a = DoubleArray(pts.size * 2)
+                  for ((i, p) in pts.withIndex()) {
+                      a[2 * i] = p.latitude
+                      a[2 * i + 1] = p.longitude
+                  }
+                  outState.putDoubleArray("pts", a)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  map.onResume()
+              }
+
+              override fun onPause() {
+                  map.onPause()
+                  super.onPause()
+              }
+
+              private fun goToMe() {
+                  if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      Toast.makeText(this, "Posizione non consentita", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  try {
+                      val lm = getSystemService(LocationManager::class.java)
+                      val l = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                      if (l == null) {
+                          Toast.makeText(this, "Posizione non ancora disponibile", Toast.LENGTH_SHORT).show()
+                      } else {
+                          map.controller.animateTo(GeoPoint(l.latitude, l.longitude))
+                      }
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Posizione non disponibile", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun dot(n: Int): BitmapDrawable {
+                  val s = dp(34)
+                  val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(bmp)
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  p.color = Color.WHITE
+                  c.drawCircle(s / 2f, s / 2f, s / 2f, p)
+                  p.color = if (n == 1) Color.rgb(45, 122, 76) else Color.rgb(30, 100, 200)
+                  c.drawCircle(s / 2f, s / 2f, s / 2f - dp(3), p)
+                  p.color = Color.WHITE
+                  p.textAlign = Paint.Align.CENTER
+                  p.isFakeBoldText = true
+                  p.textSize = dp(if (n >= 100) 11 else 14).toFloat()
+                  c.drawText(n.toString(), s / 2f, s / 2f + dp(5), p)
+                  return BitmapDrawable(resources, bmp)
+              }
+
+              private fun length(): Double {
+                  var t = 0.0
+                  for (i in 1 until pts.size) t += pts[i - 1].distanceToAsDouble(pts[i])
+                  return t
+              }
+
+              private fun routedLen(r: List<DoubleArray>): Double {
+                  var t = 0.0
+                  for (i in 1 until r.size) t += GeoPoint(r[i - 1][1], r[i - 1][0]).distanceToAsDouble(GeoPoint(r[i][1], r[i][0]))
+                  return t
+              }
+
+              private fun info() {
+                  btnMode.text = "SEGUI LE STRADE: " + modeShort[mode]
+                  val r = routed
+                  if (pts.isEmpty()) {
+                      tv.text = "Tocca la mappa per mettere i punti del percorso. Tieni premuto un punto per spostarlo, toccalo per eliminarlo o aggiungerne uno in mezzo."
+                  } else {
+                      val km = (if (r != null && mode != 0) routedLen(r) else length()) / 1000.0
+                      tv.text = pts.size.toString() + " punti  -  " + String.format(Locale.ITALY, "%.2f", km) + " km" +
+                          (if (r != null && mode != 0) " (sulle strade)" else "") +
+                          (if (rmsg.isNotEmpty()) "\n" + rmsg else "")
+                  }
+                  val lp = ArrayList<GeoPoint>()
+                  if (r != null && mode != 0) {
+                      for (c in r) lp.add(GeoPoint(c[1], c[0]))
+                  } else {
+                      lp.addAll(pts)
+                  }
+                  line.setPoints(lp)
+                  map.invalidate()
+              }
+
+              private fun modeMenu() {
+                  Theme.dialog(this)
+                      .setTitle("Segui le strade")
+                      .setItems(modeNames) { _, which ->
+                          mode = which
+                          getSharedPreferences("xplor3", Context.MODE_PRIVATE).edit().putInt("plan_mode", which).apply()
+                          schedule()
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              // calcola il percorso sulle strade con il servizio online BRouter (brouter.de)
+              private fun fetchRoute(points: List<GeoPoint>, profile: String): ArrayList<DoubleArray> {
+                  val sb = StringBuilder("https://brouter.de/brouter?lonlats=")
+                  for ((i, p) in points.withIndex()) {
+                      if (i > 0) sb.append("%7C")
+                      sb.append(String.format(Locale.US, "%.6f,%.6f", p.longitude, p.latitude))
+                  }
+                  sb.append("&profile=").append(profile).append("&alternativeidx=0&format=geojson")
+                  val c = URL(sb.toString()).openConnection() as HttpURLConnection
+                  try {
+                      c.requestMethod = "GET"
+                      c.connectTimeout = 15000
+                      c.readTimeout = 30000
+                      c.setRequestProperty("User-Agent", "Xplor3")
+                      val rc = c.responseCode
+                      if (rc != 200) throw java.io.IOException("HTTP " + rc)
+                      val txt = c.inputStream.bufferedReader().use { it.readText() }
+                      val co = JSONObject(txt).getJSONArray("features").getJSONObject(0)
+                          .getJSONObject("geometry").getJSONArray("coordinates")
+                      val out = ArrayList<DoubleArray>()
+                      for (i in 0 until co.length()) {
+                          val a = co.getJSONArray(i)
+                          out.add(doubleArrayOf(a.getDouble(0), a.getDouble(1), if (a.length() > 2) a.optDouble(2, Double.NaN) else Double.NaN))
+                      }
+                      if (out.size < 2) throw java.io.IOException("vuoto")
+                      return out
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+
+              private fun schedule() {
+                  rver++
+                  routed = null
+                  h.removeCallbacksAndMessages(null)
+                  if (mode == 0 || pts.size < 2) {
+                      rmsg = ""
+                      info()
+                      return
+                  }
+                  if (pts.size > 60) {
+                      rmsg = "Troppi punti per il calcolo sulle strade (max 60): linea retta"
+                      info()
+                      return
+                  }
+                  rmsg = "Calcolo del percorso sulle strade..."
+                  info()
+                  val v = rver
+                  val snap = ArrayList<GeoPoint>(pts)
+                  val prof = modeProf[mode]
+                  h.postDelayed({
+                      Thread {
+                          var res: ArrayList<DoubleArray>? = null
+                          var err = ""
+                          try {
+                              res = fetchRoute(snap, prof)
+                          } catch (e: Exception) {
+                              err = "Percorso sulle strade non disponibile (rete assente o nessuna strada trovata): per ora linea retta"
+                          }
+                          runOnUiThread {
+                              if (v == rver) {
+                                  routed = res
+                                  rmsg = err
+                                  info()
+                              }
+                          }
+                      }.start()
+                  }, 900L)
+              }
+
+              private fun rebuild() {
+                  for (m in markers) map.overlays.remove(m)
+                  markers.clear()
+                  for ((i, p) in pts.withIndex()) {
+                      val mk = Marker(map)
+                      mk.position = p
+                      mk.icon = dot(i + 1)
+                      mk.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                      mk.isDraggable = true
+                      mk.setOnMarkerDragListener(object : Marker.OnMarkerDragListener {
+                          override fun onMarkerDrag(marker: Marker?) {}
+                          override fun onMarkerDragStart(marker: Marker?) {}
+                          override fun onMarkerDragEnd(marker: Marker?) {
+                              if (marker == null) return
+                              val idx = markers.indexOf(marker)
+                              if (idx >= 0) {
+                                  pts[idx] = GeoPoint(marker.position.latitude, marker.position.longitude)
+                                  schedule()
+                              }
+                          }
+                      })
+                      mk.setOnMarkerClickListener { marker, _ ->
+                          pointMenu(markers.indexOf(marker))
+                          true
+                      }
+                      map.overlays.add(mk)
+                      markers.add(mk)
+                  }
+                  schedule()
+              }
+
+              private fun pointMenu(i: Int) {
+                  if (i < 0 || i >= pts.size) return
+                  val labels = ArrayList<String>()
+                  val acts = ArrayList<() -> Unit>()
+                  labels.add("Elimina il punto " + (i + 1))
+                  acts.add {
+                      pts.removeAt(i)
+                      rebuild()
+                  }
+                  if (i < pts.size - 1) {
+                      labels.add("Aggiungi un punto in mezzo, dopo questo")
+                      acts.add {
+                          val a = pts[i]
+                          val b = pts[i + 1]
+                          pts.add(i + 1, GeoPoint((a.latitude + b.latitude) / 2.0, (a.longitude + b.longitude) / 2.0))
+                          rebuild()
+                      }
+                  }
+                  Theme.dialog(this)
+                      .setTitle("Punto " + (i + 1))
+                      .setItems(labels.toTypedArray()) { _, which -> acts[which]() }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun save() {
+                  if (pts.size < 2) {
+                      Toast.makeText(this, "Servono almeno 2 punti", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val et = android.widget.EditText(this)
+                  et.setSingleLine(true)
+                  et.setText("Piano " + SimpleDateFormat("dd-MM HH-mm", Locale.ITALY).format(Date()))
+                  et.setSelection(et.text.length)
+                  Theme.dialog(this)
+                      .setTitle("Nome del percorso")
+                      .setView(et)
+                      .setPositiveButton("Salva") { _, _ ->
+                          val nm = et.text.toString().trim().replace(Regex("[\\\\/:*?\"<>|]"), "").ifEmpty { "Piano" }
+                          if (mode != 0 && routed == null) {
+                              Theme.dialog(this)
+                                  .setTitle("Percorso sulle strade non pronto")
+                                  .setMessage("Salvo comunque in linea retta tra i punti?")
+                                  .setPositiveButton("Salva in linea retta") { _, _ -> doSave(nm) }
+                                  .setNegativeButton("Annulla", null)
+                                  .show()
+                          } else {
+                              doSave(nm)
+                          }
+                      }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun doSave(nm: String) {
+                  val la = ArrayList<Double>()
+                  val lo = ArrayList<Double>()
+                  val el = ArrayList<Double>()
+                  val rr = routed
+                  if (mode != 0 && rr != null) {
+                      for (c in rr) {
+                          la.add(c[1])
+                          lo.add(c[0])
+                          el.add(c[2])
+                      }
+                  } else for (i in 0 until pts.size) {
+                      if (i == 0) {
+                          la.add(pts[0].latitude)
+                          lo.add(pts[0].longitude)
+                          el.add(Double.NaN)
+                          continue
+                      }
+                      val a = pts[i - 1]
+                      val b = pts[i]
+                      val len = a.distanceToAsDouble(b)
+                      val n = maxOf(1, Math.ceil(len / 25.0).toInt())
+                      for (k in 1..n) {
+                          val f = k.toDouble() / n
+                          la.add(a.latitude + (b.latitude - a.latitude) * f)
+                          lo.add(a.longitude + (b.longitude - a.longitude) * f)
+                          el.add(Double.NaN)
+                      }
+                  }
+                  val m = la.size
+                  val d = TrackData(la.toDoubleArray(), lo.toDoubleArray(), el.toDoubleArray(), LongArray(m), IntArray(m))
+                  val dir = File(filesDir, "tracks")
+                  dir.mkdirs()
+                  var f = File(dir, nm + ".gpx")
+                  var c = 2
+                  while (f.exists()) {
+                      f = File(dir, nm + "_" + c + ".gpx")
+                      c++
+                  }
+                  try {
+                      f.writeText(GpxWriter.write(d, f.name.removeSuffix(".gpx")))
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Salvataggio non riuscito", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  Theme.dialog(this)
+                      .setTitle("Percorso salvato")
+                      .setMessage(f.name.removeSuffix(".gpx") + "\n" + String.format(Locale.ITALY, "%.2f", d.total / 1000.0) + " km. Lo trovi anche in TRACCE.")
+                      .setPositiveButton("Roadbook") { _, _ ->
+                          startActivity(Intent(this, RoadbookActivity::class.java).putExtra("path", f.absolutePath))
+                          finish()
+                      }
+                      .setNeutralButton("Mostra sulla mappa") { _, _ ->
+                          val i = Intent(this, MainActivity::class.java)
+                          i.putExtra("show", f.absolutePath)
+                          i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                          startActivity(i)
+                          finish()
+                      }
+                      .setNegativeButton("Chiudi", null)
+                      .show()
               }
           }
 
@@ -3069,6 +4536,8 @@ jobs:
           import android.graphics.Paint
           import android.graphics.Typeface
           import android.location.Location
+          import android.media.AudioAttributes
+          import android.speech.tts.TextToSpeech
           import android.location.LocationListener
           import android.location.LocationManager
           import android.os.Bundle
@@ -3112,6 +4581,74 @@ jobs:
               private var lastK = -1
 
               private lateinit var list: LinearLayout
+              private var tts: TextToSpeech? = null
+              private var ttsOk = false
+              private var voice = true
+              private var annK = -1
+              private var annStage = 0
+              private var lastOff = 0L
+              private var wasOff = false
+              private var arrived = false
+              private lateinit var btnVoice: Button
+
+              private fun speak(t: String) {
+                  if (voice && ttsOk) tts?.speak(t.lowercase(Locale.ITALY), TextToSpeech.QUEUE_FLUSH, null, "rb")
+              }
+
+              private fun initVoice() {
+                  voice = getSharedPreferences("xplor3", Context.MODE_PRIVATE).getBoolean("rb_voice", true)
+                  btnVoice.text = if (voice) "VOCE: SI" else "VOCE: NO"
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          val r = tts?.setLanguage(Locale.ITALY)
+                          ttsOk = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
+                          try {
+                              tts?.setAudioAttributes(
+                                  AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                      .build()
+                              )
+                          } catch (e: Exception) {
+                          }
+                          if (!ttsOk) {
+                              Toast.makeText(this, "Voce italiana non disponibile: installa la sintesi vocale italiana di Google", Toast.LENGTH_LONG).show()
+                          }
+                      } else {
+                          Toast.makeText(this, "Sintesi vocale non disponibile", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              private fun toggleVoice() {
+                  voice = !voice
+                  getSharedPreferences("xplor3", Context.MODE_PRIVATE).edit().putBoolean("rb_voice", voice).apply()
+                  btnVoice.text = if (voice) "VOCE: SI" else "VOCE: NO"
+                  if (voice) speak("Voce attiva") else tts?.stop()
+              }
+
+              private val kindNames = arrayOf("Nota semplice", "Attenzione", "Pericolo", "Guado", "Cancello o passaggio chiuso", "Carburante", "Acqua")
+              private val kindPre = arrayOf("", "ATTENZIONE: ", "PERICOLO: ", "Guado: ", "Cancello: ", "Carburante: ", "Acqua: ")
+
+              private fun pickKind(cb: (String) -> Unit) {
+                  Theme.dialog(this)
+                      .setTitle("Tipo di nota")
+                      .setItems(kindNames) { _, which -> cb(kindPre[which]) }
+                      .setNegativeButton("Annulla", null)
+                      .show()
+              }
+
+              private fun full(pre: String, t: String): String =
+                  if (t == "Punto" && pre.isNotEmpty()) pre.removeSuffix(": ") else pre + t
+
+              override fun onDestroy() {
+                  try {
+                      tts?.stop()
+                      tts?.shutdown()
+                  } catch (e: Exception) {
+                  }
+                  super.onDestroy()
+              }
 
               private fun populate() {
                   list.removeAllViews()
@@ -3131,13 +4668,22 @@ jobs:
                       t1.text = (i + 1).toString() + ".  " + (if (e.kind == 2) "NOTA: " + e.text else e.text)
                       t1.textSize = 18f
                       t1.typeface = Typeface.DEFAULT_BOLD
-                      t1.setTextColor(Theme.fg(this))
+                      t1.setTextColor(
+                          if (e.kind == 2 && e.text.startsWith("PERICOLO")) Color.rgb(211, 47, 47)
+                          else if (e.kind == 2 && e.text.startsWith("ATTENZIONE")) Color.rgb(230, 120, 0)
+                          else Theme.fg(this)
+                      )
                       val t2 = TextView(this)
                       val sb = StringBuilder()
-                      sb.append("km ").append(Roadbook.km(d.dist[e.idx]))
-                      if (i > 0) sb.append("  (+").append(Roadbook.km(d.dist[e.idx] - d.dist[prev])).append(")")
+                      if (i > 0) sb.append("parziale ").append(Roadbook.km(d.dist[e.idx] - d.dist[prev])).append("  -  ")
+                      sb.append("totale ").append(Roadbook.km(d.dist[e.idx])).append(" km")
                       if (e.kind != 3) sb.append("   ").append(Roadbook.cardinal(e.heading)).append(" ").append(e.heading.toInt()).append("\u00B0")
                       if (d.hasEle) sb.append("   ").append(d.alt[e.idx].toInt()).append(" m")
+                      if (e.kind == 2 && e.wi >= 0 && e.wi < d.wpts.size) {
+                          val w0 = d.wpts[e.wi]
+                          if (w0.photo.isNotEmpty()) sb.append("   [FOTO]")
+                          if (w0.audio.isNotEmpty()) sb.append("   [VOCE]")
+                      }
                       t2.text = sb.toString()
                       t2.textSize = 14f
                       t2.setTextColor(Theme.sub(this))
@@ -3202,7 +4748,7 @@ jobs:
                   val bar = LinearLayout(this)
                   bar.orientation = LinearLayout.HORIZONTAL
                   bar.setPadding(dp(6), dp(4), dp(6), dp(6))
-                  fun btn(txt: String, act: () -> Unit) {
+                  fun btn(txt: String, act: () -> Unit): Button {
                       val b = Button(this)
                       b.text = txt
                       b.textSize = 13f
@@ -3211,13 +4757,16 @@ jobs:
                       val lp = LinearLayout.LayoutParams(0, dp(52), 1f)
                       lp.setMargins(dp(4), 0, dp(4), 0)
                       bar.addView(b, lp)
+                      return b
                   }
                   btn("PDF") { Roadbook.make(this, File(path)) }
                   btn("GPX") { Roadbook.shareGpx(this, File(path)) }
-                  btn("+ NOTA") { addNoteAtKm() }
+                  btn("+ NOTA") { pickKind { pre -> addNoteAtKm(pre) } }
+                  btnVoice = btn("VOCE") { toggleVoice() }
                   btn("INDIETRO") { finish() }
                   root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                   setContentView(root)
+                  initVoice()
               }
 
               private fun saveNotes() {
@@ -3249,6 +4798,40 @@ jobs:
                       .show()
               }
 
+              private var pendWi = -1
+              private var pendName = ""
+
+              private fun setMedia(wi: Int, photo: String?, audio: String?) {
+                  if (wi < 0 || wi >= d.wpts.size) return
+                  val w = d.wpts[wi]
+                  val np = photo ?: w.photo
+                  val na = audio ?: w.audio
+                  if (photo != null && w.photo.isNotEmpty() && w.photo != photo) Media.file(this, w.photo).delete()
+                  if (audio != null && w.audio.isNotEmpty() && w.audio != audio) Media.file(this, w.audio).delete()
+                  val l = ArrayList<Wpt>(d.wpts)
+                  l[wi] = Wpt(w.lat, w.lon, w.time, w.text, np, na)
+                  d.wpts = l
+                  saveNotes()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != Media.REQ_PHOTO) return
+                  val wi = pendWi
+                  val name = pendName
+                  pendWi = -1
+                  val f = Media.file(this, name)
+                  if (wi >= 0 && resultCode == Activity.RESULT_OK && f.exists() && f.length() > 0L) {
+                      Thread {
+                          Media.shrink(f)
+                          runOnUiThread { setMedia(wi, name, null) }
+                      }.start()
+                  } else {
+                      f.delete()
+                  }
+              }
+
               private fun addNoteAt(i: Int, text: String) {
                   val l = ArrayList<Wpt>(d.wpts)
                   l.add(Wpt(d.lat[i], d.lon[i], d.time[i], text))
@@ -3259,37 +4842,69 @@ jobs:
               private fun onRow(e: RbEntry) {
                   if (e.kind == 2 && e.wi >= 0 && e.wi < d.wpts.size) {
                       val w = d.wpts[e.wi]
+                      val labels = ArrayList<String>()
+                      val acts = ArrayList<() -> Unit>()
+                      if (w.photo.isNotEmpty()) {
+                          labels.add("Vedi la foto")
+                          acts.add { Media.showPhoto(this, w.photo) }
+                      }
+                      if (w.audio.isNotEmpty()) {
+                          labels.add("Ascolta la nota vocale")
+                          acts.add { Media.play(this, w.audio) }
+                      }
+                      labels.add("Modifica il testo")
+                      acts.add {
+                          askText("Modifica nota", w.text) { t ->
+                              val l = ArrayList<Wpt>(d.wpts)
+                              l[e.wi] = Wpt(w.lat, w.lon, w.time, t, w.photo, w.audio)
+                              d.wpts = l
+                              saveNotes()
+                          }
+                      }
+                      labels.add(if (w.photo.isEmpty()) "Aggiungi una foto" else "Sostituisci la foto")
+                      acts.add {
+                          val name = Media.newName("foto_", ".jpg")
+                          pendWi = e.wi
+                          pendName = name
+                          if (!Media.takePhoto(this, name)) pendWi = -1
+                      }
+                      labels.add(if (w.audio.isEmpty()) "Registra una nota vocale" else "Sostituisci la nota vocale")
+                      acts.add {
+                          if (!Media.hasMic(this)) {
+                              requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), Media.REQ_MIC)
+                              Toast.makeText(this, "Consenti il microfono e riprova", Toast.LENGTH_LONG).show()
+                          } else {
+                              val name = Media.newName("voce_", ".m4a")
+                              val wi = e.wi
+                              Media.record(this, name) { ok -> if (ok) setMedia(wi, null, name) }
+                          }
+                      }
+                      labels.add("Elimina la nota")
+                      acts.add {
+                          if (w.photo.isNotEmpty()) Media.file(this, w.photo).delete()
+                          if (w.audio.isNotEmpty()) Media.file(this, w.audio).delete()
+                          val l = ArrayList<Wpt>(d.wpts)
+                          l.removeAt(e.wi)
+                          d.wpts = l
+                          saveNotes()
+                      }
                       Theme.dialog(this)
                           .setTitle("Nota: " + w.text)
-                          .setItems(arrayOf("Modifica il testo", "Elimina la nota")) { _, which ->
-                              if (which == 0) {
-                                  askText("Modifica nota", w.text) { t ->
-                                      val l = ArrayList<Wpt>(d.wpts)
-                                      l[e.wi] = Wpt(w.lat, w.lon, w.time, t)
-                                      d.wpts = l
-                                      saveNotes()
-                                  }
-                              } else {
-                                  val l = ArrayList<Wpt>(d.wpts)
-                                  l.removeAt(e.wi)
-                                  d.wpts = l
-                                  saveNotes()
-                              }
-                          }
+                          .setItems(labels.toTypedArray()) { _, which -> acts[which]() }
                           .setNegativeButton("Annulla", null)
                           .show()
                   } else {
                       Theme.dialog(this)
                           .setTitle("Indicazione")
                           .setItems(arrayOf("Aggiungi una nota qui")) { _, _ ->
-                              askText("Nuova nota", "") { t -> addNoteAt(e.idx, t) }
+                              pickKind { pre -> askText("Nuova nota", "") { t -> addNoteAt(e.idx, full(pre, t)) } }
                           }
                           .setNegativeButton("Annulla", null)
                           .show()
                   }
               }
 
-              private fun addNoteAtKm() {
+              private fun addNoteAtKm(pre: String) {
                   val box = LinearLayout(this)
                   box.orientation = LinearLayout.VERTICAL
                   box.setPadding(dp(20), dp(8), dp(20), 0)
@@ -3318,7 +4933,7 @@ jobs:
                                   }
                               }
                               val txt = t.text.toString().trim()
-                              addNoteAt(idx, if (txt.isEmpty()) "Punto" else txt)
+                              addNoteAt(idx, full(pre, if (txt.isEmpty()) "Punto" else txt))
                           }
                       }
                       .setNegativeButton("Annulla", null)
@@ -3373,6 +4988,35 @@ jobs:
                   } else {
                       val e = es[k]
                       tvNext.text = "Tra " + dist(d.dist[e.idx] - d.dist[cur]) + ": " + (if (e.kind == 2) "NOTA: " + e.text else e.text)
+                  }
+                  val now = System.currentTimeMillis()
+                  if (!onRoute) {
+                      if (now - lastOff > 20000L) {
+                          lastOff = now
+                          speak("Fuori traccia")
+                      }
+                      wasOff = true
+                  } else if (wasOff) {
+                      wasOff = false
+                      speak("Di nuovo in traccia")
+                  }
+                  if (k != annK) {
+                      annK = k
+                      annStage = 0
+                  }
+                  if (k < es.size && onRoute) {
+                      val e2 = es[k]
+                      val rem = d.dist[e2.idx] - d.dist[cur]
+                      val st = if (rem <= 40.0) 3 else if (rem <= 150.0) 2 else if (rem <= 500.0) 1 else 0
+                      if (st > annStage) {
+                          annStage = st
+                          val tx = e2.text
+                          speak(if (st == 3) "Ora, " + tx else if (st == 2) "Tra 150 metri, " + tx else "Tra 500 metri, " + tx)
+                      }
+                  }
+                  if (k >= es.size && !arrived) {
+                      arrived = true
+                      speak("Arrivo raggiunto")
                   }
                   if (k != lastK) {
                       lastK = k
@@ -3626,7 +5270,7 @@ jobs:
           import java.util.Locale
           import java.util.TimeZone
 
-          class Wpt(val lat: Double, val lon: Double, val time: Long, val text: String)
+          class Wpt(val lat: Double, val lon: Double, val time: Long, val text: String, val photo: String = "", val audio: String = "")
 
           class TrackData(
               val lat: DoubleArray,
@@ -3751,6 +5395,20 @@ jobs:
                   var segN = -1
                   val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
                   fmt.timeZone = TimeZone.getTimeZone("UTC")
+                  var useRte = true
+                  try {
+                      f.bufferedReader().use { br ->
+                          var ln = br.readLine()
+                          while (ln != null) {
+                              if (ln.contains("<trkpt")) {
+                                  useRte = false
+                                  break
+                              }
+                              ln = br.readLine()
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
                   val parser = Xml.newPullParser()
                   val stream = f.inputStream()
                   try {
@@ -3765,20 +5423,22 @@ jobs:
                       var wLon = 0.0
                       var wName = ""
                       var wTime = 0L
+                      var wDesc = ""
                       var tag = ""
                       var ev = parser.eventType
                       while (ev != XmlPullParser.END_DOCUMENT) {
                           if (ev == XmlPullParser.START_TAG) {
                               tag = parser.name
-                              if (tag == "trkseg") segN++
+                              if (tag == "trkseg" || (useRte && tag == "rte")) segN++
                               if (tag == "wpt") {
                                   inW = true
                                   wLat = parser.getAttributeValue(null, "lat")?.toDoubleOrNull() ?: 0.0
                                   wLon = parser.getAttributeValue(null, "lon")?.toDoubleOrNull() ?: 0.0
                                   wName = ""
                                   wTime = 0L
+                                  wDesc = ""
                               }
-                              if (tag == "trkpt") {
+                              if (tag == "trkpt" || (useRte && tag == "rtept")) {
                                   inPt = true
                                   curLat = parser.getAttributeValue(null, "lat")?.toDoubleOrNull() ?: 0.0
                                   curLon = parser.getAttributeValue(null, "lon")?.toDoubleOrNull() ?: 0.0
@@ -3790,6 +5450,8 @@ jobs:
                                   val t = parser.text.trim()
                                   if (tag == "name") {
                                       wName = t
+                                  } else if (tag == "desc") {
+                                      wDesc = t
                                   } else if (tag == "time") {
                                       try {
                                           wTime = fmt.parse(t)?.time ?: 0L
@@ -3812,10 +5474,10 @@ jobs:
                               }
                           } else if (ev == XmlPullParser.END_TAG) {
                               if (parser.name == "wpt") {
-                                  wl.add(Wpt(wLat, wLon, wTime, wName))
+                                  wl.add(Wpt(wLat, wLon, wTime, wName, Media.parse(wDesc, "photo"), Media.parse(wDesc, "audio")))
                                   inW = false
                               }
-                              if (parser.name == "trkpt") {
+                              if (parser.name == "trkpt" || (useRte && parser.name == "rtept")) {
                                   la.add(curLat)
                                   lo.add(curLon)
                                   el.add(curEle)
@@ -3851,7 +5513,9 @@ jobs:
                   for (w in d.wpts) {
                       sb.append("<wpt lat=\"").append(w.lat).append("\" lon=\"").append(w.lon).append("\">")
                       if (w.time > 0L) sb.append("<time>").append(fmt.format(java.util.Date(w.time))).append("</time>")
-                      sb.append("<name>").append(esc(w.text)).append("</name></wpt>\n")
+                      sb.append("<name>").append(esc(w.text)).append("</name>")
+                      if (w.photo.isNotEmpty() || w.audio.isNotEmpty()) sb.append("<desc>").append(esc(Media.desc(w.photo, w.audio))).append("</desc>")
+                      sb.append("</wpt>\n")
                   }
                   sb.append("<trk><name>").append(esc(name)).append("</name>")
                   for (i in 0 until d.n) {
@@ -4112,10 +5776,10 @@ jobs:
                   return true
               }
 
-              fun addWpt(text: String): Boolean {
+              fun addWpt(text: String, photo: String = "", audio: String = ""): Boolean {
                   if (points.isEmpty()) return false
                   val p = points[points.size - 1]
-                  wpts.add(Wpt(p.lat, p.lon, System.currentTimeMillis(), text))
+                  wpts.add(Wpt(p.lat, p.lon, System.currentTimeMillis(), text, photo, audio))
                   return true
               }
 
@@ -4139,7 +5803,9 @@ jobs:
                   sb.append("<gpx version=\"1.1\" creator=\"Xplor3\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
                   for (w in wpts) {
                       sb.append("<wpt lat=\"").append(w.lat).append("\" lon=\"").append(w.lon).append("\"><time>")
-                      sb.append(iso(w.time)).append("</time><name>").append(esc(w.text)).append("</name></wpt>\n")
+                      sb.append(iso(w.time)).append("</time><name>").append(esc(w.text)).append("</name>")
+                      if (w.photo.isNotEmpty() || w.audio.isNotEmpty()) sb.append("<desc>").append(esc(Media.desc(w.photo, w.audio))).append("</desc>")
+                      sb.append("</wpt>\n")
                   }
                   sb.append("<trk><name>").append(name).append("</name><trkseg>\n")
                   var prevSeg = 0
@@ -4197,6 +5863,7 @@ jobs:
           <paths>
               <files-path name="tracks" path="tracks/" />
               <files-path name="roadbooks" path="roadbooks/" />
+              <files-path name="media" path="media/" />
           </paths>
 
           SENTIERO_EOF
